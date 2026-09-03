@@ -72,7 +72,9 @@ pub(crate) fn Open(
     let picker = use_picker();
     let leaving = use_presence();
     let field = NodeRef::new();
-    let query = RwSignal::new_local(picker.query());
+    // Untracked: this body runs inside the hole that shows the modal, and a tracked read here
+    // would make every keystroke rebuild the modal, its list and its preview editor.
+    let query = RwSignal::new_local(picker.query_untracked());
 
     // Where the keyboard lands while this is the thing in front.
     crate::focus::claim::sink(

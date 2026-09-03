@@ -23,6 +23,15 @@ impl Picker {
         self.inner.query.get()
     }
 
+    /// What has been typed, without subscribing to it.
+    ///
+    /// For a body that seeds its own state from the query: a tracked read there would rebuild
+    /// the whole body on every keystroke.
+    #[must_use]
+    pub fn query_untracked(&self) -> String {
+        self.inner.query.get_untracked()
+    }
+
     /// The rows. Tracked.
     #[must_use]
     pub fn rows(&self) -> Vec<Row> {

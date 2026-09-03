@@ -35,6 +35,11 @@ pub(crate) fn Preview(
     // Re-reading it is what made the preview flash on every keystroke of a search.
     let showing: RwSignal<Option<std::path::PathBuf>, LocalStorage> = RwSignal::new_local(None);
 
+    // The owner the preview is built under. A timer fires outside every scope, so a read started
+    // from one is spawned back into this owner. The picker closing then cancels the read before it
+    // can write to a signal that has gone with the preview.
+    let owner = zgui::reactive::Owner::current().unwrap_or_default();
+
     let following = {
         let picker = picker.clone();
         let waiting = std::rc::Rc::clone(&waiting);
@@ -55,6 +60,7 @@ pub(crate) fn Preview(
                 return;
             };
 
+            let owner = owner.clone();
             *waiting.borrow_mut() = Some(timers.set_timeout(PREVIEW_DEBOUNCE, move || {
                 let Some(handle) = handle.get_untracked() else {
                     return;
@@ -66,7 +72,7 @@ pub(crate) fn Preview(
                 }
 
                 let reading = preview.path.clone();
-                zdt_view::detached(async move {
+                let read = async move {
                     let text = zgui::task::blocking(move || head_of(&reading)).await;
                     handle.set_text(&text.unwrap_or_default());
                     showing.set(Some(preview.path.clone()));
@@ -80,6 +86,9 @@ pub(crate) fn Preview(
                         handle.set_language(named.as_deref());
                     }
                     show_place(&handle, &preview);
+                };
+                owner.with(|| {
+                    zgui::task::spawn_local(read);
                 });
             }));
         })
