@@ -32,6 +32,7 @@ zdt-syntax = { path = "crates/zdt-syntax" }
 zdt-view = { path = "crates/zdt-view" }
 zdt-icons = { path = "crates/zdt-icons" }
 zdt-gitui = { path = "crates/zdt-gitui" }
+zdt-diffview = { path = "crates/zdt-diffview" }
 zdt-ipc = { path = "crates/zdt-ipc" }
 zdt-agent = { path = "crates/zdt-agent" }
 zdt-agent-harness = { path = "crates/zdt-agent-harness" }

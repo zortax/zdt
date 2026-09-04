@@ -365,22 +365,21 @@ fn a_repository_with_no_commits_opens_without_complaint() {
 
 #[test]
 fn a_diff_flattens_to_one_row_per_line() {
-    // Which is what lets it be drawn by a virtual list: a list has to know how many rows there are
-    // without building any of them, and a structure of files holding hunks holding lines cannot
-    // say.
-    use zdt_gitui::{DiffRow, diff_rows};
+    // Which is what lets it be drawn as one document: a line per row, and a structure of files
+    // holding hunks holding lines cannot say how many that is.
+    use zdt_diffview::{Row, flatten};
 
     let diff = zdt_git::diff::between("a.txt", Some(b"one\ntwo\n"), Some(b"one\nTWO\n"));
-    let rows = diff_rows(std::slice::from_ref(&diff));
+    let rows = flatten(std::slice::from_ref(&diff), &Default::default(), false);
 
-    assert!(matches!(rows[0], DiffRow::File { .. }), "the heading first");
+    assert!(matches!(rows[0], Row::File { .. }), "the heading first");
     assert!(
-        matches!(rows[1], DiffRow::Hunk { .. }),
+        matches!(rows[1], Row::Hunk { .. }),
         "then the hunk's own line"
     );
     let lines = rows
         .iter()
-        .filter(|row| matches!(row, DiffRow::Line { .. }))
+        .filter(|row| matches!(row, Row::Line { .. }))
         .count();
     assert_eq!(lines, diff.hunks[0].lines.len());
 }
@@ -389,7 +388,7 @@ fn a_diff_flattens_to_one_row_per_line() {
 fn every_row_of_a_hunk_says_which_hunk_it_is() {
     // Because `s` stages the hunk the caret's *row* is in, and a row that did not know would stage
     // the wrong one.
-    use zdt_gitui::{DiffRow, diff_rows};
+    use zdt_diffview::{Row, flatten};
 
     let old: String = (0..40).map(|n| format!("line {n}\n")).collect();
     let mut changed: Vec<String> = (0..40).map(|n| format!("line {n}")).collect();
@@ -400,14 +399,14 @@ fn every_row_of_a_hunk_says_which_hunk_it_is() {
     let diff = zdt_git::diff::between("a.txt", Some(old.as_bytes()), Some(new.as_bytes()));
     assert_eq!(diff.hunks.len(), 2);
 
-    let rows = diff_rows(std::slice::from_ref(&diff));
-    let hunks: Vec<usize> = rows.iter().filter_map(DiffRow::hunk).collect();
+    let rows = flatten(std::slice::from_ref(&diff), &Default::default(), false);
+    let hunks: Vec<(usize, usize)> = rows.iter().filter_map(|row| row.hunk()).collect();
     assert!(
-        hunks.contains(&0) && hunks.contains(&1),
+        hunks.contains(&(0, 0)) && hunks.contains(&(0, 1)),
         "both hunks are numbered"
     );
     assert!(
-        rows.iter().any(|row| matches!(row, DiffRow::File { .. })),
+        rows.iter().any(|row| matches!(row, Row::File { .. })),
         "and the file heading belongs to neither"
     );
 }
@@ -429,7 +428,7 @@ fn the_caret_walks_the_diff_a_line_at_a_time() {
     panel.with(|git| {
         git.set_list(List::Diff);
         assert!(
-            git.diff_rows().len() > 2,
+            git.diff_body().len() > 2,
             "a heading, a hunk line and its lines"
         );
 

@@ -14,6 +14,7 @@ zdt-agent.workspace = true
 zdt-core.workspace = true
 zdt-agent-client.workspace = true
 zdt-git.workspace = true
+zdt-diffview.workspace = true
 zdt-icons.workspace = true
 zdt-syntax.workspace = true
 zdt-view.workspace = true

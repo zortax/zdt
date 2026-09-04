@@ -84,6 +84,7 @@ impl GitUi {
         self.inner.at_file.set(0);
 
         let what = self.selected();
+        let split = self.inner.side_by_side.get_untracked();
         let git = self.clone();
         zdt_view::detached(async move {
             let read = zgui::task::blocking(move || {
@@ -99,10 +100,13 @@ impl GitUi {
                     Selected::Commit(id) => zdt_git::diff::commit(&repo, id).unwrap_or_default(),
                     Selected::Nothing => Vec::new(),
                 };
-                // Coloured here, on the worker: a parse is too slow for the interface thread,
-                // and the cache makes asking again about an unchanged file free.
+                // Coloured and assembled here, on the worker: a parse is too slow for the
+                // interface thread, and the cache makes asking again about an unchanged file
+                // free.
                 let marks = files.iter().map(zdt_syntax::marks_of).collect::<Vec<_>>();
-                (files, marks)
+                let rows = zdt_diffview::flatten(&files, &Default::default(), false);
+                let body = zdt_diffview::assemble(&files, rows, |file| marks.get(file), split);
+                (files, body)
             })
             .await;
 
@@ -110,9 +114,8 @@ impl GitUi {
             if git.inner.diff_generation.get() != generation {
                 return;
             }
-            let (files, marks) = read;
-            git.inner.flat.set(Rc::new(diff_rows(&files)));
-            git.inner.marks.set(Rc::new(marks));
+            let (files, body) = read;
+            git.inner.body.set(Rc::new(body));
             git.inner.diff.set(files);
         });
     }

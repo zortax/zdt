@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zgui_editor::LanguageRegistry;
 
 use crate::Highlights;
-use crate::vocabulary::class_of;
+use crate::vocabulary::index_of;
 
 /// How many texts the store keeps.
 const KEEP: usize = 128;
@@ -62,9 +62,9 @@ impl Service {
 
         // Parsing runs outside the lock, so a large file holds nobody else up.
         let answer = zgui_editor::highlight(&config, text)?;
-        let classes = answer.captures.iter().map(|name| class_of(name)).collect();
+        let names = answer.captures.iter().map(|name| index_of(name)).collect();
         let made = Arc::new(Highlights {
-            classes,
+            names,
             lines: answer.lines,
         });
 

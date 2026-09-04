@@ -194,8 +194,7 @@
  * is the thing that knows how tall a row is, because it decided how many to build. */
 .git__branch,
 .git__file,
-.git__commit,
-.git__diff-row {
+.git__commit {
     height: 100%;
 }
 
@@ -360,89 +359,16 @@
     overflow: hidden;
 }
 
+/* The diff is an editor: one document, the editor's own fonts and colours, no caret of its own.
+ * The row the caret is on, the hunk it is in, and the tints of added and removed lines are drawn
+ * by the view from the same custom properties the rest of the panel reads. */
 .git__diff-body {
     font-family: var(--zdt-editor-font, "Mononoki Nerd Font"), monospace;
-}
-
-/* One wrapper per diff row, because a virtual list gives every row the same height and the three
- * kinds of row — a file's heading, a hunk's header, a line — have to fill it identically. */
-.git__diff-row {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-width: 0;
-    overflow: hidden;
-}
-
-/* The hunk the caret is in, which is what `s` would stage. A line down the leading edge rather
- * than a tint across it: the tints across a diff already mean added and removed. */
-.git__diff-row[data-hunk="true"] {
-    box-shadow: inset 2px 0 0 var(--zui-color-ring);
-}
-
-.git__diff-row[data-caret="true"] {
-    background-color: var(--zui-color-accent);
-}
-
-.git__diff-head {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    gap: calc(var(--zui-space-base) * 2);
-    padding: 0 calc(var(--zui-space-base) * 3);
-    background-color: var(--zui-color-muted);
-    height: 100%;
+    line-height: 17px;
 }
 
 .git__added { color: var(--zdt-git-added); }
 .git__removed { color: var(--zdt-git-removed); }
-
-/* The `@@` line. Kept, because it is what says the change is somewhere else in the file rather
- * than immediately after the one above it. */
-.git__hunk-head {
-    display: flex;
-    align-items: center;
-    height: 100%;
-    padding: 0 calc(var(--zui-space-base) * 3);
-    color: var(--zui-color-muted-foreground);
-    background-color: var(--zui-color-muted);
-    opacity: 0.7;
-}
-
-.git__line {
-    display: flex;
-    flex-direction: row;
-    align-items: center;
-    height: 100%;
-    padding-right: calc(var(--zui-space-base) * 2);
-}
-
-.git__line[data-kind="added"] { background-color: var(--zdt-git-added-bg); }
-.git__line[data-kind="removed"] { background-color: var(--zdt-git-removed-bg); }
-
-.git__line-number {
-    flex: none;
-    width: 40px;
-    padding-right: var(--zui-space-base);
-    text-align: right;
-    color: var(--editor-gutter-fg);
-}
-
-.git__line-mark {
-    flex: none;
-    width: 14px;
-    text-align: center;
-}
-
-.git__line[data-kind="added"] .git__line-mark { color: var(--zdt-git-added); }
-.git__line[data-kind="removed"] .git__line-mark { color: var(--zdt-git-removed); }
-
-.git__line-text {
-    flex: none;
-    width: max-content;
-    white-space: pre;
-    overflow: hidden;
-}
 
 .git__empty {
     flex: none;

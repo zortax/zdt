@@ -1,6 +1,8 @@
 //! What the surface knows.
 
+use std::collections::HashSet;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use zdt_agent::ask::{Ask, AskKind, Decision};
 use zdt_agent::thread::{ThreadId, ThreadShell};
@@ -199,11 +201,16 @@ struct Inner {
     menu: RwSignal<Option<(MenuKind, usize)>, LocalStorage>,
     /// The span of changes on review, while one is.
     review: RwSignal<Option<Review>, LocalStorage>,
-    /// The review's diffs, loaded off the span's checkpoints. Shared so a read costs nothing.
-    review_files: RwSignal<Rc<Vec<zdt_git::FileDiff>>, LocalStorage>,
+    /// The review's diffs, loaded off the span's checkpoints. Shared so a read costs nothing,
+    /// and shared across threads so a worker assembles them without a copy.
+    review_files: RwSignal<Arc<Vec<zdt_git::FileDiff>>, LocalStorage>,
     /// The syntax colours of each reviewed file, by its path.
     review_marks:
-        RwSignal<Rc<std::collections::HashMap<String, zdt_syntax::DiffMarks>>, LocalStorage>,
+        RwSignal<Arc<std::collections::HashMap<String, zdt_syntax::DiffMarks>>, LocalStorage>,
+    /// The review as one document, cut to the folds and the whitespace filter.
+    review_body: RwSignal<Rc<zdt_diffview::Body>, LocalStorage>,
+    /// The paths whose hunks are folded away.
+    review_folded: RwSignal<std::collections::HashSet<String>, LocalStorage>,
     /// Which file section the review's caret is on.
     review_at: RwSignal<usize, LocalStorage>,
     /// Whether the review lays old and new side by side.
@@ -247,8 +254,10 @@ impl AgentUi {
                 toggled: RwSignal::new_local(Vec::new()),
                 menu: RwSignal::new_local(None),
                 review: RwSignal::new_local(None),
-                review_files: RwSignal::new_local(Rc::new(Vec::new())),
-                review_marks: RwSignal::new_local(Rc::new(std::collections::HashMap::new())),
+                review_files: RwSignal::new_local(Arc::new(Vec::new())),
+                review_marks: RwSignal::new_local(Arc::new(std::collections::HashMap::new())),
+                review_body: RwSignal::new_local(Rc::new(zdt_diffview::Body::default())),
+                review_folded: RwSignal::new_local(std::collections::HashSet::new()),
                 review_at: RwSignal::new_local(0),
                 review_split: RwSignal::new_local(false),
                 review_ws: RwSignal::new_local(false),
@@ -1442,10 +1451,14 @@ impl AgentUi {
     pub fn open_review(&self, review: Review) {
         self.inner.screen.set(Screen::Agent);
         self.inner.review_at.set(0);
-        self.inner.review_files.set(Rc::new(Vec::new()));
+        self.inner.review_files.set(Arc::new(Vec::new()));
         self.inner
             .review_marks
-            .set(Rc::new(std::collections::HashMap::new()));
+            .set(Arc::new(std::collections::HashMap::new()));
+        self.inner
+            .review_body
+            .set(Rc::new(zdt_diffview::Body::default()));
+        self.inner.review_folded.update(HashSet::clear);
         let (root, before, after) = (
             review.root.clone(),
             review.before.clone(),
@@ -1487,22 +1500,103 @@ impl AgentUi {
                 .is_some_and(|held| (held.before, held.after) == wanted);
             if current {
                 let (files, marks) = loaded;
-                surface.inner.review_marks.set(Rc::new(marks));
-                surface.inner.review_files.set(Rc::new(files));
+                surface.inner.review_marks.set(Arc::new(marks));
+                surface.inner.review_files.set(Arc::new(files));
+                surface.rebuild_review();
+            }
+        });
+    }
+
+    /// Assembles the review's document again, off a worker, from the files as they are folded
+    /// and filtered now.
+    fn rebuild_review(&self) {
+        let files = self.inner.review_files.get_untracked();
+        let marks = self.inner.review_marks.get_untracked();
+        let folded = self.inner.review_folded.get_untracked();
+        let hide_ws = self.inner.review_ws.get_untracked();
+        let split = self.inner.review_split.get_untracked();
+        let wanted = self
+            .inner
+            .review
+            .get_untracked()
+            .map(|review| (review.before, review.after));
+        let surface = self.clone();
+        zdt_view::detached(async move {
+            let body = zgui::task::blocking(move || {
+                let rows = zdt_diffview::flatten(&files, &folded, hide_ws);
+                zdt_diffview::assemble(&files, rows, |file| marks.get(&files[file].path), split)
+            })
+            .await;
+            // A body for a review that has since closed or changed is dropped.
+            let current = surface
+                .inner
+                .review
+                .get_untracked()
+                .map(|review| (review.before, review.after));
+            if current == wanted {
+                surface.inner.review_body.set(Rc::new(body));
             }
         });
     }
 
     /// The review's diffs, oldest path first. Tracked.
     #[must_use]
-    pub fn review_files(&self) -> Rc<Vec<zdt_git::FileDiff>> {
+    pub fn review_files(&self) -> Arc<Vec<zdt_git::FileDiff>> {
         self.inner.review_files.get()
     }
 
-    /// The syntax colours of each reviewed file, by its path. Tracked.
+    /// The review as one document. Tracked.
     #[must_use]
-    pub fn review_marks(&self) -> Rc<std::collections::HashMap<String, zdt_syntax::DiffMarks>> {
-        self.inner.review_marks.get()
+    pub fn review_body(&self) -> Rc<zdt_diffview::Body> {
+        self.inner.review_body.get()
+    }
+
+    /// Whether the file at `index` is folded to its head. Tracked.
+    #[must_use]
+    pub fn review_folded(&self, index: usize) -> bool {
+        let path = self
+            .inner
+            .review_files
+            .with(|files| files.get(index).map(|file| file.path.clone()));
+        path.is_some_and(|path| self.inner.review_folded.with(|held| held.contains(&path)))
+    }
+
+    /// Folds the file at `index` to its head, or opens it again.
+    pub fn toggle_review_fold(&self, index: usize) {
+        let Some(path) = self
+            .inner
+            .review_files
+            .with_untracked(|files| files.get(index).map(|file| file.path.clone()))
+        else {
+            return;
+        };
+        self.inner.review_folded.update(|held| {
+            if !held.remove(&path) {
+                held.insert(path);
+            }
+        });
+        self.rebuild_review();
+    }
+
+    /// Opens one line of the review's diff in the editor: `file`, `hunk` and `line` name it.
+    pub fn review_open_line(&self, file: usize, hunk: usize, line: usize) {
+        let Some(review) = self.inner.review.get_untracked() else {
+            return;
+        };
+        self.inner.review_files.with_untracked(|files| {
+            let Some(held) = files.get(file) else {
+                return;
+            };
+            let number = held
+                .hunks
+                .get(hunk)
+                .and_then(|hunk| hunk.lines.get(line))
+                .and_then(|line| line.new.or(line.old))
+                .map(u64::from);
+            self.inner
+                .host
+                .open_file(&review.root.join(&held.path), number);
+        });
     }
 
     /// Which file section the review's caret is on. Tracked.
@@ -1558,6 +1652,7 @@ impl AgentUi {
     /// Turns the side-by-side layout over.
     pub fn toggle_review_split(&self) {
         self.inner.review_split.update(|held| *held = !*held);
+        self.rebuild_review();
     }
 
     /// Whether whitespace-only hunks are hidden. Tracked.
@@ -1569,6 +1664,7 @@ impl AgentUi {
     /// Turns the whitespace filter over.
     pub fn toggle_review_ws(&self) {
         self.inner.review_ws.update(|held| *held = !*held);
+        self.rebuild_review();
     }
 
     /// Takes the review off screen. `true` when one was there.

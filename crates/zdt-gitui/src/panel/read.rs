@@ -103,20 +103,12 @@ impl GitUi {
         self.inner.diff.get()
     }
 
-    /// The diff as one flat list of rows. Tracked.
+    /// The diff as one document: its rows, its text and its colours. Tracked.
     ///
-    /// Flat because it is drawn by a virtual list, and a virtual list needs to know how many rows
-    /// there are without building any of them. Flattened once beside the read, so asking is a
-    /// reference count and never a walk.
+    /// Assembled once beside the read, so asking is a reference count and never a walk.
     #[must_use]
-    pub fn diff_rows(&self) -> Rc<Vec<DiffRow>> {
-        self.inner.flat.get()
-    }
-
-    /// The syntax colours of each file of the diff, in the diff's order. Tracked.
-    #[must_use]
-    pub fn diff_marks(&self) -> Rc<Vec<zdt_syntax::DiffMarks>> {
-        self.inner.marks.get()
+    pub fn diff_body(&self) -> Rc<Body> {
+        self.inner.body.get()
     }
 
     /// Whether the panel has the keyboard. Tracked.

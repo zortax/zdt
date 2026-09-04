@@ -1,23 +1,11 @@
-//! The capture names a theme colours, and the classes that carry them.
+//! The capture names a theme colours.
 //!
 //! The list is the editor's own `--syntax-*` vocabulary, written with dots as hyphens. Every
-//! built-in theme declares each property, so a class needs no fallback chain of its own: a
-//! capture outside the list falls back along its dots before a class is chosen.
+//! built-in theme declares each property, so a name needs no fallback chain of its own: a
+//! capture outside the list falls back along its dots before a name is chosen.
 
-/// Declares the vocabulary: each name, its class, and the rule that colours the class.
-macro_rules! vocabulary {
-    ($($name:literal,)*) => {
-        /// Every colourable capture name, with the class that carries it.
-        pub const NAMES: &[(&str, &str)] = &[$(($name, concat!("syn--", $name))),*];
-
-        /// One rule per capture, over the `--syntax-*` custom properties the themes declare.
-        pub const STYLE: &str = concat!($(
-            ".syn--", $name, " { color: var(--syntax-", $name, "); }\n",
-        )*);
-    };
-}
-
-vocabulary! {
+/// Every colourable capture name.
+pub const NAMES: &[&str] = &[
     "attribute",
     "comment",
     "comment-doc",
@@ -48,16 +36,25 @@ vocabulary! {
     "variable",
     "variable-builtin",
     "variable-parameter",
+];
+
+/// Every name of the vocabulary, in the order [`index_of`] counts in.
+///
+/// What an editor is told the spans' capture indices mean, so a span re-keyed by [`index_of`]
+/// resolves to the same `--syntax-*` property here and there.
+#[must_use]
+pub fn captures() -> Vec<String> {
+    NAMES.iter().map(|name| (*name).to_owned()).collect()
 }
 
-/// The class for a capture like `function.method`: the exact name, then along its dots, then
-/// nothing — which leaves the span the text colour around it.
+/// Where a capture like `function.method` sits in the vocabulary: the exact name, then along
+/// its dots, then nowhere — which leaves the span the text colour around it.
 #[must_use]
-pub fn class_of(capture: &str) -> Option<&'static str> {
+pub fn index_of(capture: &str) -> Option<u16> {
     let mut name = capture.replace('.', "-");
     loop {
-        if let Some((_, class)) = NAMES.iter().find(|(held, _)| *held == name) {
-            return Some(class);
+        if let Some(index) = NAMES.iter().position(|held| *held == name) {
+            return Some(index as u16);
         }
         match name.rfind('-') {
             Some(cut) => name.truncate(cut),
@@ -72,23 +69,22 @@ mod tests {
 
     #[test]
     fn captures_fall_back_along_their_dots() {
-        assert_eq!(class_of("function.method"), Some("syn--function-method"));
-        assert_eq!(
-            class_of("function.method.rare"),
-            Some("syn--function-method")
-        );
-        assert_eq!(class_of("keyword.control"), Some("syn--keyword"));
-        assert_eq!(class_of("nonsense"), None);
+        let at = |name: &str| {
+            NAMES
+                .iter()
+                .position(|held| *held == name)
+                .map(|i| i as u16)
+        };
+        assert_eq!(index_of("function.method"), at("function-method"));
+        assert_eq!(index_of("function.method.rare"), at("function-method"));
+        assert_eq!(index_of("keyword.control"), at("keyword"));
+        assert_eq!(index_of("nonsense"), None);
     }
 
     #[test]
-    fn every_name_has_a_rule() {
-        for (name, class) in NAMES {
-            assert!(STYLE.contains(&format!(".{class} ")), "{name} has no rule");
-            assert!(
-                STYLE.contains(&format!("var(--syntax-{name})")),
-                "{name} reads no property"
-            );
-        }
+    fn the_vocabulary_is_what_an_editor_is_told() {
+        let told = captures();
+        assert_eq!(told.len(), NAMES.len());
+        assert_eq!(told[index_of("keyword").unwrap() as usize], "keyword");
     }
 }

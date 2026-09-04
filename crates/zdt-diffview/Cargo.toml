@@ -1,0 +1,19 @@
+[package]
+name = "zdt-diffview"
+description = "A diff drawn through the editor: flat rows, one document, editor-grade scrolling"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+zgui.workspace = true
+zgui-editor.workspace = true
+zdt-git.workspace = true
+zdt-syntax.workspace = true
+zdt-view.workspace = true
+smallvec.workspace = true
+compact_str.workspace = true

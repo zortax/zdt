@@ -5,27 +5,25 @@
 //! every line's spans; a shared cache keyed by content makes asking again free, so a diff that
 //! is recomputed on every git event re-parses only the files that changed.
 //!
-//! Colours stay in the cascade. Each capture resolves to a class over a `--syntax-*` custom
-//! property, the same vocabulary the editor reads, so a theme change recolours every span with
-//! no work here.
+//! Colours stay in the cascade. Each capture resolves to a name of one shared vocabulary, the
+//! editor's own `--syntax-*` properties, so a theme change recolours every span with no work
+//! here.
 
 mod cache;
 mod vocabulary;
-mod word;
 
 use std::sync::Arc;
 
 use smallvec::SmallVec;
 use zgui_editor::syntax::LineSpan;
 
-pub use crate::vocabulary::STYLE;
-pub use crate::word::line_view;
+pub use crate::vocabulary::captures;
 
-/// Every line of one text, highlighted and resolved to classes.
+/// Every line of one text, highlighted and resolved to the shared vocabulary.
 #[derive(Debug, Default)]
 pub struct Highlights {
-    /// The class of each capture, by the index a span carries.
-    classes: Vec<Option<&'static str>>,
+    /// Where each capture sits in the vocabulary, by the index a span carries.
+    names: Vec<Option<u16>>,
     /// One entry per line: spans in line-local byte offsets, sorted by start and then end.
     lines: Vec<SmallVec<[LineSpan; 8]>>,
 }
@@ -40,10 +38,13 @@ impl Highlights {
             .map_or(&[], |spans| spans.as_slice())
     }
 
-    /// The class a capture resolves to, when the vocabulary holds one for it.
+    /// Where a capture sits in [`captures`], when the vocabulary holds it.
+    ///
+    /// What re-keys a span for a consumer that colours by the vocabulary's own indices, such as
+    /// an editor handed the spans of many files at once.
     #[must_use]
-    pub fn class(&self, capture: u16) -> Option<&'static str> {
-        self.classes.get(capture as usize).copied().flatten()
+    pub fn vocabulary_index(&self, capture: u16) -> Option<u16> {
+        self.names.get(capture as usize).copied().flatten()
     }
 }
 

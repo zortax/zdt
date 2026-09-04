@@ -92,6 +92,8 @@ impl GitUi {
     pub fn toggle_side_by_side(&self) {
         let now = !self.inner.side_by_side.get_untracked();
         self.inner.side_by_side.set(now);
+        // The document is assembled for one layout or the other, so it is read again.
+        self.load_diff();
     }
 
     // ---- Moving ------------------------------------------------------------------------------
@@ -160,7 +162,7 @@ impl GitUi {
 
     /// How many rows the diff is drawn as.
     pub(super) fn diff_row_count(&self) -> usize {
-        self.inner.flat.with_untracked(|rows| rows.len())
+        self.inner.body.with_untracked(|body| body.len())
     }
 
     /// The unstaged entries, without subscribing.

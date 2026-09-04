@@ -1239,105 +1239,20 @@
     flex-direction: column;
 }
 
+/* The review's diff is an editor over one document: file heads, hunk heads and lines are its
+ * rows, tinted and marked by the view. The caret sits on a file's head. */
 .agent-review__body {
     flex: 1 1 auto;
     min-height: 0;
     padding: 0 2px 0 8px;
-}
-
-/* One wrapper per review row: a virtual list gives every row the same height, and the three
- * kinds of row have to fill it identically. */
-.agent-review__row {
-    display: flex;
-    flex-direction: column;
-    justify-content: center;
-    min-width: 0;
-    height: 100%;
-    overflow: hidden;
-}
-
-.agent-review__file {
-    align-items: center;
-    gap: 6px;
-    padding: 0 6px;
-    min-width: 0;
-    height: 100%;
-    border-radius: var(--zui-radius-base);
+    font-family: var(--zdt-ui-font, "Mononoki Nerd Font"), monospace;
     font-size: var(--zdt-ui-size-small);
-    font-weight: 500;
-}
-
-.agent-review__file:hover,
-.agent-review__file[data-caret="true"] {
-    background: var(--zui-color-accent);
+    line-height: 17px;
 }
 
 .agent-review__filecounts {
     color: var(--zui-color-muted-foreground);
     font-variant-numeric: tabular-nums;
-}
-
-.agent-review__hunk {
-    align-items: center;
-    padding: 0 6px;
-    height: 100%;
-    color: var(--zui-color-muted-foreground);
-    font-family: var(--zdt-ui-font, "Mononoki Nerd Font"), monospace;
-    font-size: var(--zdt-ui-size-small);
-}
-
-.agent-review__line {
-    align-items: center;
-    min-width: 0;
-    height: 100%;
-    /* The text box is as wide as its one line; the row cuts it at its own edge. */
-    overflow: hidden;
-    font-family: var(--zdt-ui-font, "Mononoki Nerd Font"), monospace;
-    font-size: var(--zdt-ui-size-small);
-}
-
-.agent-review__line[data-kind="added"] {
-    background-color: var(--zdt-git-added-bg);
-}
-
-.agent-review__line[data-kind="removed"] {
-    background-color: var(--zdt-git-removed-bg);
-}
-
-.agent-review__num {
-    flex: 0 0 auto;
-    width: 36px;
-    padding-right: 6px;
-    text-align: right;
-    color: var(--zui-color-muted-foreground);
-    font-variant-numeric: tabular-nums;
-}
-
-.agent-review__line[data-kind="added"] .agent-review__num--new {
-    color: var(--zdt-git-added);
-}
-
-.agent-review__line[data-kind="removed"] .agent-review__num--old {
-    color: var(--zdt-git-removed);
-}
-
-.agent-review__text {
-    flex: none;
-    width: max-content;
-    white-space: pre;
-    overflow: hidden;
-}
-
-/* Side by side, from the same rows: a removed line keeps the left half, an added one takes the
- * right, and context spans both. Alignment is by reading order, which is what a quick review
- * needs. */
-.agent-review__hold[data-split="true"] .agent-review__line[data-kind="removed"] {
-    width: 50%;
-}
-
-.agent-review__hold[data-split="true"] .agent-review__line[data-kind="added"] {
-    width: 50%;
-    margin-left: 50%;
 }
 
 /* Provider marks: filled brand art beside the outlines. The Claude mark keeps its own orange;

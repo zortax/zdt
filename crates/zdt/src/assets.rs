@@ -25,7 +25,6 @@ const SHEETS: &[&str] = &[
     include_str!("../../../assets/css/toast.css"),
     include_str!("../../../assets/css/completion.css"),
     include_str!("../../../assets/css/settings.css"),
-    zdt_syntax::STYLE,
     zdt_gitui::STYLE,
     zdt_agentui::STYLE,
     // Last, so one place decides what moves. Each thing that moves says nothing about it.

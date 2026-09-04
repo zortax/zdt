@@ -31,7 +31,6 @@ pub mod labels;
 pub mod panel;
 pub mod status;
 
-pub use crate::diff::{DiffRow, diff_rows};
 pub use crate::host::{Host, Nowhere};
 pub use crate::labels::{ago, ago_short, state_mark};
 pub use crate::panel::{GitModal, GitModalProps, GitPanel, GitPanelProps};

@@ -275,21 +275,11 @@ impl GitUi {
     #[must_use]
     pub fn current_hunk(&self) -> Option<(String, zdt_git::DiffHunk)> {
         let at = self.inner.at_diff.get_untracked();
-        let files = self.inner.diff.get_untracked();
-        let rows = self.inner.flat.get_untracked();
-
-        // From the caret's row forwards: a heading has no hunk of its own, and the hunk it means
-        // is the next one under it.
-        let found = rows.iter().skip(at).find_map(DiffRow::hunk)?;
-        let mut passed = 0;
-        for file in files {
-            for hunk in &file.hunks {
-                if passed == found {
-                    return Some((file.path.clone(), hunk.clone()));
-                }
-                passed += 1;
-            }
-        }
-        None
+        let body = self.inner.body.get_untracked();
+        let (file, hunk) = zdt_diffview::hunk_of(&body.rows, at)?;
+        self.inner.diff.with_untracked(|files| {
+            let file = files.get(file)?;
+            Some((file.path.clone(), file.hunks.get(hunk)?.clone()))
+        })
     }
 }
