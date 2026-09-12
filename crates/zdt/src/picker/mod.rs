@@ -144,18 +144,22 @@ impl Picker {
 
 /// What `git ls-files` says, or nothing when this is not a repository.
 ///
-/// Blocking, and a process. The answer is a list of names that git already knows, and linking a
-/// git implementation to ask would be a large dependency for one list.
-fn git_files(root: &std::path::Path) -> Vec<String> {
-    let Ok(output) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
-        .output()
-    else {
+/// A process, on the machine. The answer is a list of names that git already knows, and asking
+/// git is the whole of the work.
+async fn git_files(machine: &zdt_host::Machine, root: &std::path::Path) -> Vec<String> {
+    let argv = [
+        "git",
+        "ls-files",
+        "--cached",
+        "--others",
+        "--exclude-standard",
+    ]
+    .map(str::to_owned)
+    .to_vec();
+    let Ok(output) = machine.run(argv, root).await else {
         return Vec::new();
     };
-    if !output.status.success() {
+    if !output.success() {
         return Vec::new();
     }
     String::from_utf8_lossy(&output.stdout)

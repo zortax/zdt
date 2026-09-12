@@ -6,6 +6,7 @@ use crate::repo::{Error, Repo};
 
 /// What has happened to one path.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum State {
     /// It is as it was.
     #[default]
@@ -52,6 +53,7 @@ impl State {
 /// since. A panel that showed one letter could not say so, and that is exactly the case where
 /// somebody is about to commit half of what they think they are committing.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Entry {
     /// Which file, as git names it.
     pub path: String,

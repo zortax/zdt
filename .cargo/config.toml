@@ -20,3 +20,6 @@ zgui-platform-headless = { path = "/home/leo/Projects/zgui/crates/zgui-platform-
 zgui-layout = { path = "/home/leo/Projects/zgui/crates/zgui-layout" }
 zgui-image = { path = "/home/leo/Projects/zgui/crates/zgui-image" }
 zgui-svg = { path = "/home/leo/Projects/zgui/crates/zgui-svg" }
+
+[alias]
+xtask = "run -p xtask --"

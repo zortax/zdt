@@ -39,6 +39,7 @@ tracing-subscriber.workspace = true
 
 lsp-types.workspace = true
 zdt-core.workspace = true
+zdt-host.workspace = true
 zdt-git.workspace = true
 zdt-lsp.workspace = true
 zdt-vim.workspace = true
@@ -60,6 +61,7 @@ zgui-svg.workspace = true
 image.workspace = true
 roxmltree.workspace = true
 portable-pty.workspace = true
+flume.workspace = true
 zgui-terminal.workspace = true
 zgui-ui.workspace = true
 zgui-ui-icons.workspace = true

@@ -108,43 +108,16 @@ pub fn run(workspace: &Workspace, leaf: &str, handle: Option<&EditorHandle>) {
             let signs = zgui::reactive::use_local_context::<Git>();
 
             zdt_view::detached(async move {
-                let done = zgui::task::blocking(move || {
-                    let repo = zdt_git::Repo::open(&root)?;
-                    let named = repo
-                        .relative(&path)
-                        .ok_or_else(|| zdt_git::Error::NotARepository(path.clone()))?;
-                    let found = if staging {
-                        zdt_git::diff::worktree(&repo, &named)?
-                    } else {
-                        zdt_git::diff::staged(&repo, &named)?
-                    };
-                    // The one covering the line the caret is on, matched by where it starts in
-                    // whichever file it is a diff of.
-                    let wanted = found.hunks.into_iter().find(|hunk| {
-                        let start = if staging {
-                            hunk.new_start
-                        } else {
-                            hunk.old_start
-                        };
-                        let count = if staging {
-                            hunk.new_count
-                        } else {
-                            hunk.old_count
-                        };
-                        let from = start.saturating_sub(1) as usize;
-                        (from..from + count.max(1) as usize).contains(&at)
-                    });
-                    let Some(wanted) = wanted else {
-                        return Ok(false);
-                    };
-                    if staging {
-                        zdt_git::stage::stage_hunks(&repo, &named, &[wanted])?;
-                    } else {
-                        zdt_git::stage::unstage_hunks(&repo, &named, &[wanted])?;
-                    }
-                    Ok::<bool, zdt_git::Error>(true)
-                })
-                .await;
+                let done = workspace
+                    .machine()
+                    .git(zdt_host::GitRequest::StageHunkAt {
+                        root,
+                        path,
+                        line: at,
+                        staging,
+                    })
+                    .await
+                    .map(|answer| matches!(answer, zdt_host::GitResponse::Found(true)));
 
                 match done {
                     Ok(true) => {

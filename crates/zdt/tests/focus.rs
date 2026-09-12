@@ -22,7 +22,12 @@ fn mount(window: &Window) -> (Workspace, Explorer) {
     window.scope.with(|| {
         let workspace = Workspace::new(Project::at("/tmp"));
         zdt::focus::provide(workspace.focus().clone());
-        let explorer = Explorer::new("/tmp", Filter::default(), workspace.focus().clone());
+        let explorer = Explorer::new(
+            "/tmp",
+            Filter::default(),
+            workspace.focus().clone(),
+            zdt_host::Machine::local(),
+        );
         (workspace, explorer)
     })
 }

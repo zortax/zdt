@@ -56,7 +56,8 @@ fn host(window: &Window) -> SessionHost {
     let root = zdt::session::host::detached_root();
     window.scope.with(|| {
         let global = zdt::app::global::install();
-        let host = SessionHost::new(global, root);
+        let hosts = zdt::remote::Hosts::new(global.settings().clone(), root.clone());
+        let host = SessionHost::new(global, root, hosts);
         zdt::session::host::provide(host.clone());
         host
     })
@@ -94,7 +95,7 @@ fn the_splits_and_their_shares_come_back() {
     let mut views = capture::Views::default();
     window
         .scope
-        .with(|| restore::apply(&restored, &taken, &mut views));
+        .with(|| restore::apply(&restored, &taken, &Default::default(), &mut views));
 
     assert_eq!(restored.workspace().windows().len(), 3);
     let back = window.scope.with(|| snap(&restored));
@@ -173,10 +174,10 @@ fn a_session_survives_a_trip_through_the_disk() {
         snap(&session)
     });
 
-    let directory = zdt::session::store::directory_for(&place.state, &place.project);
+    let directory = zdt::session::store::directory_for(&place.state, &place.key());
     zdt::session::store::write_manifest(&directory, &taken).expect("it writes");
 
-    let back = zdt::session::store::read(&place.state, &place.project).expect("it reads");
+    let back = zdt::session::store::read(&place.state, &place.key()).expect("it reads");
     assert_eq!(back.root, taken.root);
     assert_eq!(back.order, taken.order);
     assert_eq!(back.windows.len(), taken.windows.len());
@@ -233,7 +234,7 @@ fn a_dirty_buffer_keeps_its_text_and_its_history() {
         history: schema::HistorySnapshot::default(),
         trimmed: false,
     };
-    let directory = zdt::session::store::directory_for(&place.state, &place.project);
+    let directory = zdt::session::store::directory_for(&place.state, &place.key());
     let reference = zdt::session::store::write_blob(&directory, 0, &content).expect("it writes");
 
     let back = zdt::session::store::read_blob(&directory, &reference).expect("it reads");
@@ -251,10 +252,10 @@ fn a_file_that_changed_while_the_editor_was_closed_is_not_clobbered() {
     // rather than written over it.
     let place = Place::new("conflict");
     let path = place.file("a.txt", "before\n");
-    let stored = capture::stamp(&path);
+    let stored = capture::stamp(&zdt_host::Machine::local(), &path);
 
     std::fs::write(&path, "somebody else changed it\n").expect("it writes");
-    let now = capture::stamp(&path);
+    let now = capture::stamp(&zdt_host::Machine::local(), &path);
 
     assert!(!stored.matches(&now), "the change is noticed");
     assert!(stored.matches(&stored), "an unchanged file is unchanged");
@@ -265,7 +266,7 @@ fn a_file_that_was_only_touched_is_still_the_same_file() {
     // The time is advisory: a network share can move it backwards and a checkout can leave it.
     let place = Place::new("touched");
     let path = place.file("a.txt", "same\n");
-    let one = capture::stamp(&path);
+    let one = capture::stamp(&zdt_host::Machine::local(), &path);
     let two = schema::DiskStamp {
         mtime_ms: one.mtime_ms + 10_000,
         ..one

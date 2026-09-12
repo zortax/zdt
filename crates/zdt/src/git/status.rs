@@ -16,7 +16,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use rustc_hash::FxHashMap;
-use zdt_git::{Repo, State};
+use zdt_git::State;
 use zdt_icons as icons;
 use zgui::reactive::prelude::*;
 use zgui::reactive::{LocalStorage, RwSignal};
@@ -136,8 +136,10 @@ struct Inner {
     root: PathBuf,
     /// The clock the reads are debounced on, lent by whichever window is attached.
     clock: zdt_view::Clock,
-    /// The repository the root is in, when it is in one.
-    repo: Option<Repo>,
+    /// Whether the root is in a repository at all.
+    repository: bool,
+    /// The machine the repository is on.
+    machine: zdt_host::Machine,
     /// Whether anything is looking.
     wanted: Cell<bool>,
     /// What git says, by path, with the directories above them rolled in.
@@ -156,14 +158,19 @@ impl Status {
     /// The repository is looked for once, here. A root that is in none answers nothing, and every
     /// method costs nothing from then on.
     #[must_use]
-    pub fn new(root: impl Into<PathBuf>, clock: zdt_view::Clock) -> Self {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        repository: bool,
+        machine: zdt_host::Machine,
+        clock: zdt_view::Clock,
+    ) -> Self {
         let root = root.into();
-        let repo = Repo::open(&root).ok();
         Self {
             inner: Rc::new(Inner {
                 root,
                 clock,
-                repo,
+                repository,
+                machine,
                 wanted: Cell::new(false),
                 marks: RwSignal::new_local(Rc::new(FxHashMap::default())),
                 pending: RefCell::new(None),
@@ -175,7 +182,7 @@ impl Status {
     /// Whether the tree is in a repository at all.
     #[must_use]
     pub fn is_repository(&self) -> bool {
-        self.inner.repo.is_some()
+        self.inner.repository
     }
 
     /// What the row for `path` shows. Tracked.
@@ -231,9 +238,9 @@ impl Status {
         if !self.inner.wanted.get() {
             return;
         }
-        let Some(repo) = self.inner.repo.clone() else {
+        if !self.inner.repository {
             return;
-        };
+        }
         let generation = self.inner.generation.get().wrapping_add(1);
         self.inner.generation.set(generation);
 
@@ -241,9 +248,16 @@ impl Status {
         // Detached: closing the tree is what stops the watching, and a read cancelled half way
         // would leave the marks saying what was true two commits ago.
         zdt_view::detached(async move {
-            let found =
-                zgui::task::blocking(move || zdt_git::status::status(&repo).unwrap_or_default())
-                    .await;
+            let root = status.inner.root.clone();
+            let found = match status
+                .inner
+                .machine
+                .git(zdt_host::GitRequest::Status { root })
+                .await
+            {
+                Ok(zdt_host::GitResponse::Entries(found)) => found,
+                _ => Vec::new(),
+            };
             // An answer to a question nobody is asking any more.
             if status.inner.generation.get() != generation {
                 return;

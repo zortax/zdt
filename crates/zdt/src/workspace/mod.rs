@@ -83,6 +83,8 @@ pub struct Workspace {
 
 struct Inner {
     project: Project,
+    /// The machine the files are on.
+    machine: zdt_host::Machine,
     buffers: RwSignal<SlotMap<BufferId, Buffer>, LocalStorage>,
     /// The buffer line's order, which is the order buffers were opened in and `>b` reorders.
     order: RwSignal<Vec<BufferId>, LocalStorage>,
@@ -145,6 +147,11 @@ impl Workspace {
     /// There is always a window and always a buffer in it: an editor with nothing on screen has
     /// nowhere to put the caret, and every action would have to say what to do about it.
     pub fn new(project: Project) -> Self {
+        Self::on(project, zdt_host::Machine::local())
+    }
+
+    /// The same, over the machine `project`'s files are on.
+    pub fn on(project: Project, machine: zdt_host::Machine) -> Self {
         let mut buffers = SlotMap::with_key();
         let scratch =
             buffers.insert_with_key(|id| Buffer::text(id, None, zgui_editor::Document::new("")));
@@ -161,6 +168,7 @@ impl Workspace {
         Self {
             inner: Rc::new(Inner {
                 project,
+                machine,
                 buffers: RwSignal::new_local(buffers),
                 order: RwSignal::new_local(vec![scratch]),
                 windows: RwSignal::new_local(windows),
@@ -186,6 +194,11 @@ impl Workspace {
     /// The directory everything is relative to.
     pub fn project(&self) -> &Project {
         &self.inner.project
+    }
+
+    /// The machine the files are on.
+    pub fn machine(&self) -> &zdt_host::Machine {
+        &self.inner.machine
     }
 
     /// Where the keyboard is.

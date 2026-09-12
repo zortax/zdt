@@ -46,7 +46,8 @@ fn host(window: &Window) -> SessionHost {
     let root = zdt::session::host::detached_root();
     window.scope.with(|| {
         let global = zdt::app::global::install();
-        let host = SessionHost::new(global, root);
+        let hosts = zdt::remote::Hosts::new(global.settings().clone(), root.clone());
+        let host = SessionHost::new(global, root, hosts);
         zdt::session::host::provide(host.clone());
         host
     })

@@ -271,13 +271,13 @@ fn worktree(agent: &zdt_agentui::AgentUi, workspace: &Workspace) {
     let workspace = workspace.clone();
 
     zdt_view::detached(async move {
-        let read = {
-            let root = root.clone();
-            zgui::task::blocking(move || {
-                let repo = zdt_git::Repo::open(&root).ok()?;
-                zdt_git::branches(&repo).ok()
-            })
+        let read = match workspace
+            .machine()
+            .git(zdt_host::GitRequest::Branches { root: root.clone() })
             .await
+        {
+            Ok(zdt_host::GitResponse::Branches(branches)) => Some(branches),
+            _ => None,
         };
         let Some(branches) = read else {
             workspace.say("this project is not in a git repository");

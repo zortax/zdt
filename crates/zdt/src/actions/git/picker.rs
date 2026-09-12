@@ -20,17 +20,21 @@ pub fn picker(workspace: &Workspace, leaf: &str) {
 
     zdt_view::detached(async move {
         let read = {
-            let root = root.clone();
-            let which = which.clone();
-            zgui::task::blocking(move || {
-                let repo = zdt_git::Repo::open(&root).ok()?;
-                Some(match which.as_str() {
-                    "git_status" => Answer::Status(zdt_git::status::status(&repo).ok()?),
-                    "git_commits" => Answer::Commits(zdt_git::log::log(&repo, None, 500).ok()?),
-                    _ => Answer::Branches(zdt_git::branches(&repo).ok()?),
-                })
-            })
-            .await
+            let request = match which.as_str() {
+                "git_status" => zdt_host::GitRequest::Status { root: root.clone() },
+                "git_commits" => zdt_host::GitRequest::Log {
+                    root: root.clone(),
+                    start: None,
+                    limit: 500,
+                },
+                _ => zdt_host::GitRequest::Branches { root: root.clone() },
+            };
+            match workspace.machine().git(request).await {
+                Ok(zdt_host::GitResponse::Entries(entries)) => Some(Answer::Status(entries)),
+                Ok(zdt_host::GitResponse::Commits(commits)) => Some(Answer::Commits(commits)),
+                Ok(zdt_host::GitResponse::Branches(branches)) => Some(Answer::Branches(branches)),
+                _ => None,
+            }
         };
 
         let Some(read) = read else {
@@ -156,20 +160,16 @@ pub(super) fn checkout(workspace: &Workspace, root: &std::path::Path, name: &str
     let notify = crate::notify::use_notify();
     let signs = zgui::reactive::use_local_context::<Git>();
     zdt_view::detached(async move {
-        let done = {
-            let name = name.clone();
-            zgui::task::blocking(move || {
-                std::process::Command::new("git")
-                    .arg("-C")
-                    .arg(&root)
-                    .args(["checkout", &name])
-                    .output()
-            })
-            .await
-        };
+        let done = workspace
+            .machine()
+            .run(
+                vec!["git".to_owned(), "checkout".to_owned(), name.clone()],
+                &root,
+            )
+            .await;
 
         match done {
-            Ok(output) if output.status.success() => {
+            Ok(output) if output.success() => {
                 match notify.as_ref() {
                     Some(notify) => notify.ok(format!("on {name}")),
                     None => workspace.say(format!("on {name}")),

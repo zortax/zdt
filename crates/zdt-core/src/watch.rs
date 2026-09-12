@@ -16,7 +16,7 @@ use std::sync::{Arc, Mutex};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 
 /// What happened to a path.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Kind {
     /// It was written to. The tree has the same shape as before.
     Written,
@@ -25,7 +25,7 @@ pub enum Kind {
 }
 
 /// One thing that happened on disk.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Change {
     /// What it happened to.
     pub path: PathBuf,

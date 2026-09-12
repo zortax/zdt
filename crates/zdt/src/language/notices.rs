@@ -18,8 +18,28 @@ impl Language {
         zdt_view::detached(async move {
             let started = {
                 let wanted = wanted.clone();
-                zgui::task::background(async move { zdt_lsp::pool::start(&wanted, notices).await })
-                    .await
+                let machine = language.inner.workspace.machine().clone();
+                zgui::task::background(async move {
+                    let exec = zdt_host::Exec {
+                        program: wanted.command.clone(),
+                        args: wanted.args.clone(),
+                        cwd: wanted.root.clone(),
+                        env: wanted.env.clone(),
+                    };
+                    let io = machine.spawn_process(&exec).await.map_err(|error| {
+                        zdt_lsp::client::ClientError::Spawn {
+                            command: wanted.command.clone(),
+                            source: std::io::Error::other(error.to_string()),
+                        }
+                    })?;
+                    let piped = zdt_lsp::client::Piped {
+                        reader: io.reader,
+                        writer: io.writer,
+                        finish: io.finish,
+                    };
+                    zdt_lsp::Client::attach(&wanted, piped, notices).await
+                })
+                .await
             };
 
             match started {

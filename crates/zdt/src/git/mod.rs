@@ -102,8 +102,16 @@ impl Git {
         let path = path.to_path_buf();
         let git = self.clone();
         zdt_view::detached(async move {
-            let reading = path.clone();
-            let found = zgui::task::blocking(move || zdt_git::hunks(&reading)).await;
+            let asked = git
+                .inner
+                .workspace
+                .machine()
+                .git(zdt_host::GitRequest::Hunks { path: path.clone() })
+                .await;
+            let found = match asked {
+                Ok(zdt_host::GitResponse::Hunks(found)) => found,
+                _ => Vec::new(),
+            };
 
             let changed = git
                 .inner

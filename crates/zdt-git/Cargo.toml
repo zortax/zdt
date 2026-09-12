@@ -11,6 +11,10 @@ workspace = true
 
 [dependencies]
 gix.workspace = true
+serde = { workspace = true, optional = true }
 rustc-hash.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+
+[features]
+serde = ["dep:serde"]

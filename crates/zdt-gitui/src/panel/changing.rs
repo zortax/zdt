@@ -24,12 +24,12 @@ impl GitUi {
         let Selected::File { path, .. } = self.selected() else {
             return;
         };
-        self.change(move |repo| {
-            if staging {
-                zdt_git::stage::stage_file(repo, &path)
-            } else {
-                zdt_git::stage::unstage_file(repo, &path)
-            }
+        let root = self.inner.root.clone();
+        let paths = vec![path];
+        self.change(if staging {
+            GitRequest::StageFiles { root, paths }
+        } else {
+            GitRequest::UnstageFiles { root, paths }
         });
     }
 
@@ -41,12 +41,13 @@ impl GitUi {
         // Which way round depends on which side of the panel the diff came from: the staged list
         // shows what is in the index, and "stage" there means nothing.
         let staged = matches!(self.selected(), Selected::File { staged: true, .. });
-        self.change(move |repo| {
-            if staged {
-                Ok(())
-            } else {
-                zdt_git::stage::stage_hunks(repo, &path, std::slice::from_ref(&hunk))
-            }
+        if staged {
+            return;
+        }
+        self.change(GitRequest::StageHunks {
+            root: self.inner.root.clone(),
+            path,
+            hunks: vec![hunk],
         });
     }
 
@@ -56,12 +57,13 @@ impl GitUi {
             return;
         };
         let staged = matches!(self.selected(), Selected::File { staged: true, .. });
-        self.change(move |repo| {
-            if staged {
-                zdt_git::stage::unstage_hunks(repo, &path, std::slice::from_ref(&hunk))
-            } else {
-                Ok(())
-            }
+        if !staged {
+            return;
+        }
+        self.change(GitRequest::UnstageHunks {
+            root: self.inner.root.clone(),
+            path,
+            hunks: vec![hunk],
         });
     }
 
@@ -81,11 +83,17 @@ impl GitUi {
         }
         let focus = self.inner.list.get_untracked();
         let hunk = (focus == List::Diff).then(|| self.current_hunk()).flatten();
-        self.change(move |repo| match &hunk {
-            Some((path, hunk)) => {
-                zdt_git::stage::discard_hunks(repo, path, std::slice::from_ref(hunk))
-            }
-            None => zdt_git::stage::discard_file(repo, &path),
+        let root = self.inner.root.clone();
+        self.change(match hunk {
+            Some((path, hunk)) => GitRequest::DiscardHunks {
+                root,
+                path,
+                hunks: vec![hunk],
+            },
+            None => GitRequest::DiscardFiles {
+                root,
+                paths: vec![path],
+            },
         });
     }
 
@@ -96,11 +104,9 @@ impl GitUi {
             .into_iter()
             .map(|entry| entry.path)
             .collect();
-        self.change(move |repo| {
-            for path in &paths {
-                zdt_git::stage::stage_file(repo, path)?;
-            }
-            Ok(())
+        self.change(GitRequest::StageFiles {
+            root: self.inner.root.clone(),
+            paths,
         });
     }
 
@@ -111,11 +117,9 @@ impl GitUi {
             .into_iter()
             .map(|entry| entry.path)
             .collect();
-        self.change(move |repo| {
-            for path in &paths {
-                zdt_git::stage::unstage_file(repo, path)?;
-            }
-            Ok(())
+        self.change(GitRequest::UnstageFiles {
+            root: self.inner.root.clone(),
+            paths,
         });
     }
 
@@ -149,7 +153,11 @@ impl GitUi {
         let amend = self.inner.amending.get();
         let message = message.to_owned();
         self.inner.message.set(None);
-        self.change(move |repo| zdt_git::commit(repo, &message, amend).map(|_| ()));
+        self.change(GitRequest::Commit {
+            root: self.inner.root.clone(),
+            message,
+            amend,
+        });
     }
 
     /// Checks out the branch the caret is on.
@@ -170,28 +178,18 @@ impl GitUi {
         // Through git itself: a checkout writes the working tree, updates the index and moves
         // `HEAD`, and doing two of those three correctly is worse than doing none of them.
         let name = branch.name.clone();
-        self.change_with_git(move |root| {
-            std::process::Command::new("git")
-                .arg("-C")
-                .arg(root)
-                .args(["checkout", &name])
-                .output()
-        });
+        self.change_with_git(vec!["git".to_owned(), "checkout".to_owned(), name]);
     }
 
-    /// Runs `work` against the repository, then reads everything again.
-    pub(super) fn change(
-        &self,
-        work: impl FnOnce(&Repo) -> Result<(), zdt_git::Error> + Send + 'static,
-    ) {
-        let Some(repo) = self.inner.repo.borrow().clone() else {
+    /// Asks the repository for `request`, then reads everything again.
+    pub(super) fn change(&self, request: GitRequest) {
+        if !self.inner.repository {
             return;
-        };
+        }
         let git = self.clone();
         zdt_view::detached(async move {
-            let done = zgui::task::blocking(move || work(&repo)).await;
-            match done {
-                Ok(()) => {
+            match git.inner.machine.git(request).await {
+                Ok(_) => {
                     git.inner.problem.set(None);
                     git.refresh();
                     git.inner.host.changed();
@@ -206,36 +204,21 @@ impl GitUi {
     }
 
     /// The same, for the one operation that runs git itself.
-    pub(super) fn change_with_git(
-        &self,
-        work: impl FnOnce(&std::path::Path) -> std::io::Result<std::process::Output> + Send + 'static,
-    ) {
-        let Some(root) = self
-            .inner
-            .repo
-            .borrow()
-            .as_ref()
-            .map(|repo| repo.root().to_path_buf())
-        else {
+    pub(super) fn change_with_git(&self, argv: Vec<String>) {
+        if !self.inner.repository {
             return;
-        };
+        }
         let git = self.clone();
         zdt_view::detached(async move {
-            let done = zgui::task::blocking(move || work(&root)).await;
-            match done {
-                Ok(output) if output.status.success() => {
+            let root = git.inner.root.clone();
+            match git.inner.machine.run(argv, &root).await {
+                Ok(output) if output.success() => {
                     git.inner.problem.set(None);
                     git.refresh();
                     git.inner.host.changed();
                 }
                 Ok(output) => {
-                    let said = String::from_utf8_lossy(&output.stderr);
-                    let first = said
-                        .lines()
-                        .map(str::trim)
-                        .find(|line| !line.is_empty())
-                        .unwrap_or("git refused")
-                        .to_owned();
+                    let first = output.first_complaint("git refused");
                     git.inner.problem.set(Some(first.clone()));
                     git.complain(first);
                 }
@@ -245,17 +228,20 @@ impl GitUi {
     }
 
     /// Opens whatever the caret is on in an editor, and closes the modal.
+    ///
+    /// The path is joined under the panel's root. The entry carries where the file is on its
+    /// machine, and that is what is opened.
     pub fn open_selected(&self) {
         let path: Option<PathBuf> = match self.selected() {
-            Selected::File { path, .. } => self
-                .inner
-                .repo
-                .borrow()
-                .as_ref()
-                .map(|repo| repo.absolute(&path)),
+            Selected::File { path, .. } => self.inner.entries.with_untracked(|entries| {
+                entries
+                    .iter()
+                    .find(|entry| entry.path == path)
+                    .map(|entry| entry.full.clone())
+            }),
             _ => None,
         };
-        let Some(path) = path.filter(|path| path.exists()) else {
+        let Some(path) = path else {
             return;
         };
         self.close();

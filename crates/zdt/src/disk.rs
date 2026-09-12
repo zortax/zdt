@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use rustc_hash::FxHashSet;
 use zdt_core::watch::{Change, Kind};
+use zdt_host::WatchHandle;
 
 use crate::explorer::Explorer;
 use crate::git::{Git, Head, Status};
@@ -38,12 +39,6 @@ use crate::workspace::Workspace;
 /// A save writes a temporary and renames it, a build writes a directory full of files, and a
 /// checkout rewrites the whole tree. All of them are one read at the end of the wait.
 const SETTLE: Duration = Duration::from_millis(120);
-
-/// How many changes are held between one settle and the next.
-///
-/// A checkout of a large branch overruns this, which is why overrunning it is remembered: what is
-/// lost is *which* files moved, and the answer to that is to read them all.
-const WAITING: usize = 512;
 
 /// What the editor reads again when the disk moves.
 ///
@@ -61,8 +56,10 @@ struct Inner {
     head: Head,
     /// The clock the settle runs on, lent by whichever window is attached.
     clock: zdt_view::Clock,
-    /// The watch itself. In an `Arc` because a walk of its directories runs on a worker.
-    watch: Arc<zdt_core::watch::Watch>,
+    /// The git panel, told when the repository itself moves.
+    gitui: zdt_gitui::GitUi,
+    /// The watch itself, once the machine has made it. Dropping it stops the watching.
+    watch: RefCell<Option<Rc<WatchHandle>>>,
     /// Where the repository keeps its own files, when the project is in one.
     dot_git: Option<PathBuf>,
     /// Which files moved since the last read.
@@ -72,7 +69,7 @@ struct Inner {
     /// Whether the repository itself moved: a commit, a stage, a checkout.
     repository: Cell<bool>,
     /// Whether more changes arrived than could be held, so which files moved is not known.
-    flooded: Arc<AtomicBool>,
+    flooded: RefCell<Arc<AtomicBool>>,
     /// The read that is waiting to happen.
     pending: RefCell<Option<zdt_view::Pending>>,
     /// What carries changes from the watch onto the interface thread.
@@ -82,8 +79,14 @@ struct Inner {
 impl Disk {
     /// Watches the project under `workspace` and keeps everything named here in step with it.
     ///
-    /// A project that cannot be watched answers `None`, and the editor works as it did before a
-    /// watch existed: what is on disk is read when something asks for it.
+    /// `dot_git` is where the repository keeps its own files, watched whole: git replaces `HEAD`
+    /// and the index instead of writing into them, and the project's own walk leaves `.git` out.
+    ///
+    /// The watch is asked of the machine and arrives behind this call. A project that cannot be
+    /// watched leaves the editor working as it did before a watch existed: what is on disk is
+    /// read when something asks for it.
+    // Every part the disk drives, named: a struct of them would be this list under another name.
+    #[allow(clippy::too_many_arguments)]
     #[must_use]
     pub fn follow(
         workspace: &Workspace,
@@ -91,30 +94,10 @@ impl Disk {
         git: &Git,
         status: &Status,
         head: &Head,
+        gitui: &zdt_gitui::GitUi,
         clock: &zdt_view::Clock,
-    ) -> Option<Self> {
-        let root = workspace.project().root().to_path_buf();
-
-        // A bounded channel, so a checkout that rewrites ten thousand files cannot grow the queue
-        // without end. What overruns it is remembered rather than lost.
-        let (sender, receiver) = tokio::sync::mpsc::channel::<Change>(WAITING);
-        let flooded = Arc::new(AtomicBool::new(false));
-        let watch = {
-            let flooded = Arc::clone(&flooded);
-            zdt_core::watch::Watch::over(&root, move |change| {
-                if sender.try_send(change).is_err() {
-                    flooded.store(true, Ordering::Relaxed);
-                }
-            })?
-        };
-
-        // The repository's own directory, watched whole: git replaces `HEAD` and the index instead
-        // of writing into them, and the project's own walk leaves `.git` out.
-        let dot_git = zdt_git::Repo::open(&root).ok().map(|repo| repo.dot_git());
-        if let Some(dot_git) = dot_git.as_deref() {
-            watch.whole(dot_git);
-        }
-
+        dot_git: Option<PathBuf>,
+    ) -> Self {
         let disk = Self {
             inner: Rc::new(Inner {
                 workspace: workspace.clone(),
@@ -123,30 +106,70 @@ impl Disk {
                 status: status.clone(),
                 head: head.clone(),
                 clock: clock.clone(),
-                watch,
+                gitui: gitui.clone(),
+                watch: RefCell::new(None),
                 dot_git,
                 changed: RefCell::new(FxHashSet::default()),
                 moved: Cell::new(false),
                 repository: Cell::new(false),
-                flooded,
+                flooded: RefCell::new(Arc::new(AtomicBool::new(false))),
                 pending: RefCell::new(None),
                 pump: RefCell::new(None),
             }),
         };
-
-        // Everything the watch sees, on the interface thread. The pump is held here, so dropping
-        // the last handle ends it.
-        let pump = zgui::tokio::spawn_receiver(receiver, {
-            let disk = disk.clone();
-            move |change| disk.saw(&change)
-        });
-        *disk.inner.pump.borrow_mut() = Some(pump);
-
-        // The rest of the project's directories. A walk, so it belongs on a worker; the root is
-        // already watched, so nothing at the top of the project is missed while it runs.
-        disk.sync();
+        disk.arm();
         disk.inner.head.refresh();
-        Some(disk)
+        disk
+    }
+
+    /// Asks the machine for the watch, and starts reading from it when it arrives.
+    ///
+    /// Called again after a connection comes back: the watch that was is gone with it.
+    pub fn arm(&self) {
+        let disk = self.clone();
+        zdt_view::detached(async move {
+            let root = disk.inner.workspace.project().root().to_path_buf();
+            let watching = disk
+                .inner
+                .workspace
+                .machine()
+                .watch(&root, disk.inner.dot_git.as_deref())
+                .await;
+            let Some(zdt_host::Watching {
+                changes,
+                flooded,
+                handle,
+            }) = watching
+            else {
+                return;
+            };
+            let handle = Rc::new(handle);
+            *disk.inner.watch.borrow_mut() = Some(Rc::clone(&handle));
+            *disk.inner.flooded.borrow_mut() = flooded;
+
+            // Everything the watch sees, on the interface thread. The pump is held here, so
+            // dropping the last handle ends it.
+            let pump = zgui::tokio::spawn_receiver(changes, {
+                let disk = disk.clone();
+                move |change| disk.saw(&change)
+            });
+            *disk.inner.pump.borrow_mut() = Some(pump);
+
+            // The rest of the project's directories. A walk, so it belongs on a worker; the root
+            // is already watched, so nothing at the top of the project is missed while it runs.
+            disk.sync();
+        });
+    }
+
+    /// Reads everything again, as a watch that lost count would.
+    ///
+    /// What a connection coming back asks for: which files moved while it was away is not known,
+    /// and the answer to that is to read them all.
+    pub fn reread_all(&self) {
+        self.inner.flooded.borrow().store(true, Ordering::Relaxed);
+        self.inner.repository.set(true);
+        self.inner.moved.set(true);
+        self.settle();
     }
 
     /// Takes one change from the watch and puts the read off until they stop arriving.
@@ -179,7 +202,7 @@ impl Disk {
     /// Reads again whatever the changes since the last settle asked for.
     fn settle(&self) {
         let inner = &self.inner;
-        let flooded = inner.flooded.swap(false, Ordering::Relaxed);
+        let flooded = inner.flooded.borrow().swap(false, Ordering::Relaxed);
         let moved = inner.moved.replace(false) || flooded;
         let repository = inner.repository.replace(false) || flooded;
         let changed = std::mem::take(&mut *inner.changed.borrow_mut());
@@ -191,6 +214,7 @@ impl Disk {
             for buffer in inner.workspace.order_untracked() {
                 inner.git.refresh(buffer);
             }
+            inner.gitui.repository_moved();
         }
 
         if repository || !changed.is_empty() {
@@ -223,9 +247,9 @@ impl Disk {
 
     /// Watches every directory of the project, and stops watching the ones that went away.
     fn sync(&self) {
-        let watch = Arc::clone(&self.inner.watch);
-        zdt_view::detached(async move {
-            zgui::task::blocking(move || watch.sync()).await;
-        });
+        let Some(watch) = self.inner.watch.borrow().clone() else {
+            return;
+        };
+        zdt_view::detached(async move { watch.sync().await });
     }
 }

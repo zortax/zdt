@@ -8,6 +8,7 @@ use crate::repo::{Error, Repo};
 
 /// What is being left out.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Kind {
     /// One file.
     File,

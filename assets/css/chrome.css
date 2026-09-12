@@ -71,6 +71,36 @@
     color: var(--zui-color-foreground);
 }
 
+/* Which machine the session is on. Quiet while the connection is up; the full colour when it is
+ * down, because then it is the one thing in the header worth reading. */
+.chrome__host {
+    flex: none;
+    display: flex;
+    flex-direction: row;
+    align-items: center;
+    height: 20px;
+    border-radius: var(--zui-radius-sm);
+    gap: var(--zui-space-xs);
+    padding: 0 var(--zui-space-sm);
+    color: var(--zui-color-muted-foreground);
+    font-size: var(--zdt-ui-size-small, 11px);
+    text-wrap-mode: nowrap;
+}
+
+.chrome__host:hover {
+    background-color: var(--zui-color-accent);
+    color: var(--zui-color-foreground);
+}
+
+.chrome__host[data-state="down"],
+.chrome__host[data-state="failed"] {
+    color: var(--zdt-diagnostic-error);
+}
+
+.chrome__host[data-state="connecting"] {
+    color: var(--zdt-diagnostic-warning, var(--zui-color-foreground));
+}
+
 /* The buffer line. Tabs shrink before they scroll, and the row never pushes the window buttons
  * off the end. */
 .bufferline {
@@ -321,6 +351,27 @@
 }
 
 .statusline__lsp[data-state="failed"] {
+    color: var(--zdt-diagnostic-error);
+    opacity: 1;
+}
+
+/* Which machine the buffer is on, drawn like the servers' word: dim while everything is fine. */
+.statusline__host {
+    display: flex;
+    align-items: center;
+    gap: var(--zui-space-xs);
+    color: var(--zui-color-muted-foreground);
+    opacity: 0.6;
+    padding: 0 calc(var(--zui-space-base) * 2);
+    text-wrap-mode: nowrap;
+}
+
+.statusline__host[data-state="up"] .statusline__dot {
+    background-color: var(--zdt-git-added);
+}
+
+.statusline__host[data-state="down"],
+.statusline__host[data-state="failed"] {
     color: var(--zdt-diagnostic-error);
     opacity: 1;
 }

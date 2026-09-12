@@ -73,7 +73,12 @@ impl zdt_agentui::Host for Editor {
     }
 
     fn open_project(&self, root: &Path, inherits: Option<&Path>) {
-        let Some(key) = SessionKey::of(root) else {
+        // The thread is on the machine of the session on screen: the sidebar lists that
+        // machine's daemon and no other.
+        let host = self
+            .session()
+            .and_then(|session| session.key().host().cloned());
+        let Some(key) = SessionKey::on(host.as_ref(), root) else {
             self.complain(&format!("{} is not a directory", root.display()));
             return;
         };
@@ -83,16 +88,16 @@ impl zdt_agentui::Host for Editor {
         if let Some(base) = inherits
             && self.sessions.find(&key).is_none()
             && let Some(state) = zdt_core::state::State::discover()
+            && let Some(base) = SessionKey::on(host.as_ref(), base)
         {
-            if let Some(open) = SessionKey::of(base)
-                .and_then(|held| self.sessions.find(&held))
+            if let Some(open) = self
+                .sessions
+                .find(&base)
                 .and_then(|id| self.sessions.session(id))
             {
                 open.flush();
             }
-            let target = key.path().unwrap_or(root);
-            let base = std::fs::canonicalize(base).unwrap_or_else(|_| base.to_path_buf());
-            crate::session::store::clone_into(&state, &base, target);
+            crate::session::store::clone_into(&state, &base, &key);
         }
         self.sessions.reveal(key.clone(), &[]);
         // The keyboard follows onto the revealed session's own surface.
@@ -162,12 +167,39 @@ impl zdt_agentui::Host for Editor {
             return;
         };
         let root = session.workspace().project().root().to_path_buf();
+        let machine = session.machine().clone();
         zdt_view::detached(async move {
-            let walked = zgui::task::blocking(move || {
-                zdt_core::search::files::walk(&root, zdt_core::search::files::Walk::default())
-            })
-            .await;
+            let walked = machine
+                .walk_all(&root, zdt_core::search::files::Walk::default())
+                .await
+                .unwrap_or_default();
             then(walked);
+        });
+    }
+
+    fn checkpoint_changes(
+        &self,
+        root: &Path,
+        before: &str,
+        after: &str,
+        then: std::rc::Rc<dyn Fn(Option<Vec<zdt_git::FileDiff>>)>,
+    ) {
+        let Some(session) = self.session() else {
+            then(None);
+            return;
+        };
+        let machine = session.machine().clone();
+        let request = zdt_host::GitRequest::CheckpointChanges {
+            root: root.to_path_buf(),
+            old: before.to_owned(),
+            new: after.to_owned(),
+        };
+        zdt_view::detached(async move {
+            let files = match machine.git(request).await {
+                Ok(zdt_host::GitResponse::Diffs(files)) => Some(files),
+                _ => None,
+            };
+            then(files);
         });
     }
 

@@ -53,10 +53,12 @@ pub struct Open {
 pub const USAGE: &str = "\
 zdt — a modal editor
 
-    zdt [OPTIONS] [DIRECTORY] [FILE ...]
+    zdt [OPTIONS] [DIRECTORY | HOST:PATH] [FILE ...]
 
 A directory names the session to work in. With none, the session is the working directory, so
-`zdt` is always in one. Files are opened into whichever session that is.
+`zdt` is always in one. Files are opened into whichever session that is. `HOST:/path` or
+`HOST:~/path` names a directory on a machine reached over ssh, by the name `[remote.hosts]` gives
+it or as an ssh target.
 
 A zdt already working in that directory takes it over: this one hands the directory across and
 exits, and the running editor opens or focuses a window for it.
@@ -88,6 +90,7 @@ pub fn parse() -> Launch {
 #[must_use]
 pub fn parse_from(arguments: impl Iterator<Item = PathBuf>) -> Launch {
     let mut directory: Option<PathBuf> = None;
+    let mut remote: Option<SessionKey> = None;
     let mut files: Vec<PathBuf> = Vec::new();
     let mut standalone = false;
     let mut new_window = false;
@@ -116,15 +119,41 @@ pub fn parse_from(arguments: impl Iterator<Item = PathBuf>) -> Launch {
             }
             "--standalone" => standalone = true,
             "-n" | "--new-window" => new_window = true,
-            // Everything else is a path. A directory names the session; the rest are files.
+            // Everything else is a path. A directory names the session; the rest are files. A
+            // directory that is here wins over a machine's name that happens to look like one.
             _ => {
                 if argument.is_dir() {
                     directory.get_or_insert(argument);
+                } else if directory.is_none()
+                    && remote.is_none()
+                    && let Some(key) = SessionKey::parse(&argument.to_string_lossy())
+                {
+                    remote = Some(key);
                 } else {
                     files.push(argument);
                 }
             }
         }
+    }
+
+    // A directory on another machine: the files named after it are under it, as written.
+    if let Some(key) = remote {
+        let files = files
+            .into_iter()
+            .map(|file| {
+                if file.is_absolute() {
+                    file
+                } else {
+                    key.path().join(file)
+                }
+            })
+            .collect();
+        return Launch::Open(Open {
+            key,
+            files,
+            standalone,
+            new_window,
+        });
     }
 
     let real = |path: PathBuf| std::fs::canonicalize(&path).unwrap_or(path);
@@ -234,6 +263,16 @@ mod tests {
     fn a_flag_after_a_path_is_still_a_flag() {
         let here = env!("CARGO_MANIFEST_DIR");
         assert!(open(&[here, "--standalone"]).standalone);
+    }
+
+    #[test]
+    fn a_machine_and_a_path_name_a_session_elsewhere() {
+        let asked = open(&["box:/home/leo/work", "src/main.rs"]);
+        assert_eq!(asked.key.to_string(), "box:/home/leo/work");
+        assert_eq!(
+            asked.files,
+            vec![PathBuf::from("/home/leo/work/src/main.rs")]
+        );
     }
 
     #[test]

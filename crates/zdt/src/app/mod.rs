@@ -61,13 +61,16 @@ pub fn Root(
     session: Session,
     /// The files named on the command line.
     files: Vec<PathBuf>,
+    /// A session on another machine to reach once the window is up, when one was asked for.
+    #[prop(optional)]
+    pending: Option<crate::session::SessionKey>,
 ) -> impl IntoView {
     let global = global::use_global();
     let (theme, scheme) = (global.theme(), global.scheme());
     view! {
         ZdtTheme(theme = theme, scheme = scheme) {
             Toaster(corner = ToastCorner::BottomRight, limit = 4, label = "Notifications") {
-                WindowBody(session = session, files = files)
+                WindowBody(session = session, files = files, pending = pending)
             }
         }
     }
@@ -82,6 +85,8 @@ fn WindowBody(
     session: Session,
     /// The files named on the command line.
     files: Vec<PathBuf>,
+    /// A session on another machine to reach once the window is up.
+    pending: Option<crate::session::SessionKey>,
 ) -> impl IntoView {
     let mut global = global::use_global();
     let settings = global.settings().clone();
@@ -122,8 +127,17 @@ fn WindowBody(
     client.show(session.id());
     crate::session::client::provide(client.clone());
 
-    for file in files {
-        crate::files::open_argument(session.workspace(), &file);
+    // A directory on another machine is reached now, the first moment there is a window for its
+    // session to land in and a toaster for the connecting to be seen in. The files go with it.
+    match pending {
+        Some(key) => {
+            host.reveal(key, &files);
+        }
+        None => {
+            for file in files {
+                crate::files::open_argument(session.workspace(), &file);
+            }
+        }
     }
 
     // What this window is called follows what it is showing.
@@ -218,9 +232,12 @@ fn SessionShell(
     let following = {
         let agent = zdt_agentui::use_agent();
         let root = session.project().root().to_path_buf();
+        let daemon = crate::session::host::use_host().agent_for(&session);
         RenderEffect::new(move |_| {
-            if showing.get() {
-                agent.showing_project(&root);
+            if showing.get()
+                && let Some(daemon) = daemon.as_ref()
+            {
+                agent.showing(daemon, &root);
             }
         })
     };

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*"]
+members = ["crates/*", "xtask"]
 
 [workspace.package]
 version = "0.1.0"
@@ -22,6 +22,8 @@ zgui-svg = { git = "https://github.com/zortax/zgui" }
 zgui-editor = { path = "/home/leo/Projects/zgui-editor", features = ["serde"] }
 zgui-terminal = { path = "/home/leo/Projects/zgui-terminal", features = ["pty"] }
 portable-pty = "0.9"
+flume = { version = "0.12", default-features = false, features = ["async"] }
+tar = "0.4"
 
 # --- this workspace ----------------------------------------------------------------------
 zdt-core = { path = "crates/zdt-core" }
@@ -40,6 +42,8 @@ zdt-agent-claude = { path = "crates/zdt-agent-claude" }
 zdt-agent-codex = { path = "crates/zdt-agent-codex" }
 zdt-agent-client = { path = "crates/zdt-agent-client" }
 zdt-agentui = { path = "crates/zdt-agentui" }
+zdt-host = { path = "crates/zdt-host" }
+zdt-hostd = { path = "crates/zdt-hostd" }
 zdt-excalidraw = { path = "crates/zdt-excalidraw" }
 excalidraw = { path = "crates/excalidraw" }
 excalidraw-rough = { path = "crates/excalidraw-rough" }
@@ -89,6 +93,7 @@ gix = { version = "0.85", default-features = false, features = [
 tokio = { version = "1", features = [
     "process",
     "io-util",
+    "io-std",
     "rt",
     "rt-multi-thread",
     "macros",
@@ -124,7 +129,7 @@ base64 = "0.22"
 sha1 = "0.10"
 
 # --- data --------------------------------------------------------------------------------
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 rmp-serde = "1"
 toml = "0.9"

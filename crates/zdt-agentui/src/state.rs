@@ -171,7 +171,11 @@ pub struct AgentUi {
 }
 
 struct Inner {
-    client: AgentClient,
+    /// The daemon of the machine the session on screen is on.
+    ///
+    /// A signal, because a session on another machine has a daemon of its own there: showing it
+    /// swaps the connection, and everything drawn from the connection follows.
+    client: RwSignal<AgentClient, LocalStorage>,
     host: Rc<dyn Host>,
     /// Whether the sidebar is on screen.
     open: RwSignal<bool, LocalStorage>,
@@ -241,7 +245,7 @@ impl AgentUi {
     pub fn new(client: AgentClient, host: Rc<dyn Host>) -> Self {
         Self {
             inner: Rc::new(Inner {
-                client,
+                client: RwSignal::new_local(client),
                 host,
                 open: RwSignal::new_local(false),
                 screen: RwSignal::new_local(Screen::Editor),
@@ -277,10 +281,16 @@ impl AgentUi {
         &self.inner.side_width
     }
 
-    /// The connection behind the surface.
+    /// The connection behind the surface. Tracked, so a view follows a swap.
     #[must_use]
-    pub fn client(&self) -> &AgentClient {
-        &self.inner.client
+    pub fn client(&self) -> AgentClient {
+        self.inner.client.get()
+    }
+
+    /// The same, without subscribing.
+    #[must_use]
+    pub fn client_untracked(&self) -> AgentClient {
+        self.inner.client.get_untracked()
     }
 
     /// The application around the surface.
@@ -333,7 +343,7 @@ impl AgentUi {
     #[must_use]
     pub fn rows(&self) -> Vec<SideRow> {
         Self::rows_of(
-            &self.inner.client.threads(),
+            &self.client().threads(),
             self.inner.archived_shown.get(),
             &self.inner.filter.get(),
         )
@@ -359,7 +369,7 @@ impl AgentUi {
     #[must_use]
     fn visible_untracked(&self) -> Vec<ThreadShell> {
         Self::threads_of(Self::rows_of(
-            &self.inner.client.threads_untracked(),
+            &self.client_untracked().threads_untracked(),
             self.inner.archived_shown.get_untracked(),
             &self.inner.filter.get_untracked(),
         ))
@@ -585,7 +595,16 @@ impl AgentUi {
     ///
     /// Called whenever a window puts a session on screen. What follows from it is [`Self::settle`],
     /// which every arrival of the daemon's rows runs again.
-    pub fn showing_project(&self, root: &std::path::Path) {
+    pub fn showing(&self, client: &AgentClient, root: &std::path::Path) {
+        // Another machine's daemon: nothing selected here means anything there. A thread's
+        // number on one machine is a different thread's on another.
+        if !self.inner.client.with_untracked(|held| held.is(client)) {
+            self.inner.client.set(client.clone());
+            self.clear_selection();
+            self.close_review();
+            self.close_commit();
+            self.inner.creating.borrow_mut().take();
+        }
         if self
             .inner
             .here
@@ -616,7 +635,7 @@ impl AgentUi {
     /// The thread in `root` a person worked in last, when it has one.
     #[must_use]
     pub fn thread_in(&self, root: &std::path::Path) -> Option<ThreadShell> {
-        last_in(&self.inner.client.threads_untracked(), root)
+        last_in(&self.client_untracked().threads_untracked(), root)
     }
 
     /// Puts the selection back in step with the session on screen.
@@ -629,10 +648,10 @@ impl AgentUi {
         let answer = answer_for(
             &root,
             self.selected_shell_untracked().as_ref(),
-            &self.inner.client.threads_untracked(),
+            &self.client_untracked().threads_untracked(),
             Asked {
                 screen: self.inner.screen.get_untracked(),
-                listed: self.inner.client.has_listed_untracked(),
+                listed: self.client_untracked().has_listed_untracked(),
                 asked_in: self.inner.creating.borrow().clone(),
             },
         );
@@ -648,7 +667,7 @@ impl AgentUi {
             Answer::Make => {
                 self.clear_selection();
                 *self.inner.creating.borrow_mut() = Some(root.clone());
-                self.inner.client.create(root, String::new());
+                self.client_untracked().create(root, String::new());
             }
             Answer::Nothing => self.clear_selection(),
         }
@@ -669,7 +688,7 @@ impl AgentUi {
     /// The selected thread's shell, as the daemon last said. Tracked.
     #[must_use]
     pub fn selected_shell(&self) -> Option<ThreadShell> {
-        self.selected().and_then(|id| self.inner.client.thread(id))
+        self.selected().and_then(|id| self.client().thread(id))
     }
 
     /// The row under `index` of the visible list, as the daemon last said.
@@ -732,7 +751,7 @@ impl AgentUi {
             self.close_review();
             self.close_commit();
         }
-        self.inner.client.watch(shell.id);
+        self.client_untracked().watch(shell.id);
     }
 
     /// Leaves the chat showing nothing.
@@ -849,13 +868,13 @@ impl AgentUi {
             self.inner.host.say("no thread is selected");
             return;
         };
-        self.inner.client.send(thread, trimmed.to_owned());
+        self.client_untracked().send(thread, trimmed.to_owned());
     }
 
     /// Stops the selected thread's turn.
     pub fn interrupt(&self) {
         match self.selected_untracked() {
-            Some(thread) => self.inner.client.interrupt(thread),
+            Some(thread) => self.client_untracked().interrupt(thread),
             None => self.inner.host.say("no thread is selected"),
         }
     }
@@ -863,7 +882,7 @@ impl AgentUi {
     /// Makes a thread that works in `root`, on the named provider instance. Empty means the
     /// daemon's default. The selection follows once the daemon answers.
     pub fn create_in(&self, root: std::path::PathBuf, instance: String) {
-        self.inner.client.create(root, instance);
+        self.client_untracked().create(root, instance);
     }
 
     /// Takes the row under the caret away, history included.
@@ -879,7 +898,7 @@ impl AgentUi {
             return;
         }
         self.deselect(shell.id);
-        self.inner.client.delete(shell.id);
+        self.client_untracked().delete(shell.id);
     }
 
     // ---- Lifecycle ---------------------------------------------------------------------------
@@ -896,16 +915,15 @@ impl AgentUi {
             return;
         };
         if shell.pinned > 0.0 {
-            self.inner.client.pin(shell.id, 0.0);
+            self.client_untracked().pin(shell.id, 0.0);
         } else {
             let top = self
-                .inner
-                .client
+                .client_untracked()
                 .threads_untracked()
                 .iter()
                 .map(|held| held.pinned)
                 .fold(0.0_f64, f64::max);
-            self.inner.client.pin(shell.id, top + 1.0);
+            self.client_untracked().pin(shell.id, top + 1.0);
         }
     }
 
@@ -919,8 +937,7 @@ impl AgentUi {
             return;
         }
         let mut pinned: Vec<ThreadShell> = self
-            .inner
-            .client
+            .client_untracked()
             .threads_untracked()
             .into_iter()
             .filter(|held| held.pinned > 0.0 && !held.archived)
@@ -934,8 +951,8 @@ impl AgentUi {
             return;
         }
         let other = &pinned[there as usize];
-        self.inner.client.pin(shell.id, other.pinned);
-        self.inner.client.pin(other.id, shell.pinned);
+        self.client_untracked().pin(shell.id, other.pinned);
+        self.client_untracked().pin(other.id, shell.pinned);
         // The caret follows the row to where it lands.
         self.inner.at.update(|held| {
             *held = (*held as isize + delta).max(0) as usize;
@@ -945,28 +962,28 @@ impl AgentUi {
     /// Settles the row under the caret, or takes it back out.
     pub fn settle_toggle(&self) {
         if let Some(shell) = self.caret_shell() {
-            self.inner.client.settle(shell.id, !shell.settled);
+            self.client_untracked().settle(shell.id, !shell.settled);
         }
     }
 
     /// Archives the row under the caret, or brings it back.
     pub fn archive_toggle(&self) {
         if let Some(shell) = self.caret_shell() {
-            self.inner.client.archive(shell.id, !shell.archived);
+            self.client_untracked().archive(shell.id, !shell.archived);
         }
     }
 
     /// Marks the row under the caret unread, or read.
     pub fn unread_toggle(&self) {
         if let Some(shell) = self.caret_shell() {
-            self.inner.client.mark_unread(shell.id, !shell.unread);
+            self.client_untracked().mark_unread(shell.id, !shell.unread);
         }
     }
 
     /// Puts the row under the caret to sleep until `until_ms`. Zero wakes it.
     pub fn snooze_until(&self, until_ms: u64) {
         if let Some(shell) = self.caret_shell() {
-            self.inner.client.snooze(shell.id, until_ms);
+            self.client_untracked().snooze(shell.id, until_ms);
         }
     }
 
@@ -975,7 +992,7 @@ impl AgentUi {
         let Some(shell) = self.caret_shell() else {
             return;
         };
-        let client = self.inner.client.clone();
+        let client = self.client_untracked().clone();
         self.inner.host.ask_line(
             "Rename thread (empty makes a name up)",
             &shell.title,
@@ -998,7 +1015,7 @@ impl AgentUi {
                 .say("there is no picker to offer the conversations in");
             return;
         };
-        self.inner.client.list_imports(instance.clone());
+        self.client_untracked().list_imports(instance.clone());
         let title: &'static str = match provider.as_str() {
             "claude" => "Import from Claude Code",
             "codex" => "Import from Codex",
@@ -1009,10 +1026,10 @@ impl AgentUi {
             if done == Some(true) {
                 return true;
             }
-            if !surface.inner.client.has_imports() {
+            if !surface.client_untracked().has_imports() {
                 return false;
             }
-            let Some((answered, rows)) = surface.inner.client.take_imports() else {
+            let Some((answered, rows)) = surface.client_untracked().take_imports() else {
                 return true;
             };
             if answered != instance {
@@ -1034,7 +1051,7 @@ impl AgentUi {
                     (row.title.clone(), format!("{place} \u{00b7} {age}"))
                 })
                 .collect();
-            let client = surface.inner.client.clone();
+            let client = surface.client_untracked().clone();
             let picking = instance.clone();
             let ids: Vec<String> = rows.into_iter().map(|row| row.id).collect();
             offer(
@@ -1054,14 +1071,13 @@ impl AgentUi {
     /// Keeps `text` as `thread`'s unsent draft, when it differs from what is kept.
     pub fn save_draft(&self, thread: ThreadId, text: String) {
         let same = self
-            .inner
-            .client
+            .client_untracked()
             .threads_untracked()
             .iter()
             .find(|held| held.id == thread)
             .is_some_and(|held| held.draft == text);
         if !same {
-            self.inner.client.set_draft(thread, text);
+            self.client_untracked().set_draft(thread, text);
         }
     }
 
@@ -1071,7 +1087,7 @@ impl AgentUi {
     #[must_use]
     pub fn asking(&self) -> Option<Ask> {
         self.selected()?;
-        self.inner.client.asks().into_iter().next()
+        self.client_untracked().asks().into_iter().next()
     }
 
     /// Which question of a question ask is being answered. Tracked.
@@ -1097,7 +1113,7 @@ impl AgentUi {
         if !matches!(ask.kind, AskKind::Tool { .. }) {
             return;
         }
-        self.inner.client.decide(thread, ask.id, decision);
+        self.client_untracked().decide(thread, ask.id, decision);
         self.clear_answers();
     }
 
@@ -1156,7 +1172,8 @@ impl AgentUi {
         picked.push(answer);
         if picked.len() >= questions {
             if let Some(thread) = self.selected_untracked() {
-                self.inner.client.answer(thread, ask.id.clone(), picked);
+                self.client_untracked()
+                    .answer(thread, ask.id.clone(), picked);
             }
             self.clear_answers();
         } else {
@@ -1178,7 +1195,7 @@ impl AgentUi {
     #[must_use]
     fn asking_untracked(&self) -> Option<Ask> {
         self.inner.selected.get_untracked()?;
-        self.inner.client.asks_untracked().into_iter().next()
+        self.client_untracked().asks_untracked().into_iter().next()
     }
 
     // ---- The composer's menus ----------------------------------------------------------------
@@ -1256,17 +1273,17 @@ impl AgentUi {
         match kind {
             MenuKind::Mode => {
                 if let Some(mode) = zdt_agent::mode::RuntimeMode::CHOICES.get(index) {
-                    self.inner.client.set_mode(thread, *mode);
+                    self.client_untracked().set_mode(thread, *mode);
                 }
             }
             MenuKind::Model => {
                 if let Some(id) = self.model_ids(false).get(index) {
-                    self.inner.client.set_model(thread, id.clone());
+                    self.client_untracked().set_model(thread, id.clone());
                 }
             }
             MenuKind::Effort => {
                 if let Some(id) = self.effort_ids(false).get(index) {
-                    self.inner.client.set_effort(thread, id.clone());
+                    self.client_untracked().set_effort(thread, id.clone());
                 }
             }
         }
@@ -1300,9 +1317,9 @@ impl AgentUi {
                 let current = shell.map(|shell| shell.model).unwrap_or_default();
                 let ids = self.model_ids(tracked);
                 let session = if tracked {
-                    self.inner.client.catalog().models
+                    self.client_untracked().catalog().models
                 } else {
-                    self.inner.client.catalog_untracked().models
+                    self.client_untracked().catalog_untracked().models
                 };
                 if session.is_empty() {
                     ids.iter()
@@ -1336,9 +1353,9 @@ impl AgentUi {
                 let current = shell.map(|shell| shell.effort).unwrap_or_default();
                 let ids = self.effort_ids(tracked);
                 let session = if tracked {
-                    self.inner.client.catalog().efforts
+                    self.client_untracked().catalog().efforts
                 } else {
-                    self.inner.client.catalog_untracked().efforts
+                    self.client_untracked().catalog_untracked().efforts
                 };
                 session
                     .into_iter()
@@ -1361,8 +1378,7 @@ impl AgentUi {
     /// the chip. Tracked.
     #[must_use]
     pub fn efforts_known(&self) -> bool {
-        self.inner
-            .client
+        self.client_untracked()
             .catalog()
             .efforts
             .iter()
@@ -1374,9 +1390,9 @@ impl AgentUi {
     /// The provider's own `default` becomes the empty word, like a model's.
     fn effort_ids(&self, tracked: bool) -> Vec<String> {
         let session = if tracked {
-            self.inner.client.catalog().efforts
+            self.client_untracked().catalog().efforts
         } else {
-            self.inner.client.catalog_untracked().efforts
+            self.client_untracked().catalog_untracked().efforts
         };
         session
             .into_iter()
@@ -1396,9 +1412,9 @@ impl AgentUi {
     /// decides", and it holds across sessions and resumes.
     fn model_ids(&self, tracked: bool) -> Vec<String> {
         let session = if tracked {
-            self.inner.client.catalog().models
+            self.client_untracked().catalog().models
         } else {
-            self.inner.client.catalog_untracked().models
+            self.client_untracked().catalog_untracked().models
         };
         if session.is_empty() {
             let mut ids = vec![String::new()];
@@ -1422,8 +1438,7 @@ impl AgentUi {
     #[must_use]
     fn selected_shell_untracked(&self) -> Option<ThreadShell> {
         let id = self.inner.selected.get_untracked()?;
-        self.inner
-            .client
+        self.client_untracked()
             .threads_untracked()
             .into_iter()
             .find(|shell| shell.id == id)
@@ -1434,7 +1449,7 @@ impl AgentUi {
     /// Takes the proposed plan and has it carried out.
     pub fn implement(&self) {
         match self.selected_untracked() {
-            Some(thread) => self.inner.client.implement(thread),
+            Some(thread) => self.client_untracked().implement(thread),
             None => self.inner.host.say("no thread is selected"),
         }
     }
@@ -1478,33 +1493,43 @@ impl AgentUi {
 
         let surface = self.clone();
         let wanted = (before.clone(), after.clone());
-        zdt_view::detached(async move {
-            let loaded = zgui::task::blocking(move || {
-                let repo = zdt_git::Repo::open(&root).ok()?;
-                let files = zdt_git::checkpoint::changes(&repo, &before, &after).ok()?;
-                // Coloured on the worker: a parse is too slow for the interface thread, and
-                // the shared cache makes a re-opened review free.
-                let marks = files
-                    .iter()
-                    .map(|file| (file.path.clone(), zdt_syntax::marks_of(file)))
-                    .collect::<std::collections::HashMap<_, _>>();
-                Some((files, marks))
-            })
-            .await
-            .unwrap_or_default();
-            // A stale answer is dropped: the review may have moved on while the worker read.
-            let current = surface
-                .inner
-                .review
-                .get_untracked()
-                .is_some_and(|held| (held.before, held.after) == wanted);
-            if current {
-                let (files, marks) = loaded;
-                surface.inner.review_marks.set(Arc::new(marks));
-                surface.inner.review_files.set(Arc::new(files));
-                surface.rebuild_review();
-            }
-        });
+        let host = Rc::clone(&self.inner.host);
+        host.checkpoint_changes(
+            &root,
+            &before,
+            &after,
+            Rc::new(move |files: Option<Vec<zdt_git::FileDiff>>| {
+                let surface = surface.clone();
+                let wanted = wanted.clone();
+                zdt_view::detached(async move {
+                    let loaded = zgui::task::blocking(move || {
+                        let files = files?;
+                        // Coloured on the worker: a parse is too slow for the interface thread,
+                        // and the shared cache makes a re-opened review free.
+                        let marks = files
+                            .iter()
+                            .map(|file| (file.path.clone(), zdt_syntax::marks_of(file)))
+                            .collect::<std::collections::HashMap<_, _>>();
+                        Some((files, marks))
+                    })
+                    .await
+                    .unwrap_or_default();
+                    // A stale answer is dropped: the review may have moved on while the worker
+                    // read.
+                    let current = surface
+                        .inner
+                        .review
+                        .get_untracked()
+                        .is_some_and(|held| (held.before, held.after) == wanted);
+                    if current {
+                        let (files, marks) = loaded;
+                        surface.inner.review_marks.set(Arc::new(marks));
+                        surface.inner.review_files.set(Arc::new(files));
+                        surface.rebuild_review();
+                    }
+                });
+            }),
+        );
     }
 
     /// Assembles the review's document again, off a worker, from the files as they are folded
@@ -1720,8 +1745,7 @@ impl AgentUi {
 
     /// Every turn diff in the timeline, oldest first.
     fn turn_diffs(&self) -> Vec<zdt_agent::change::TurnDiff> {
-        self.inner
-            .client
+        self.client_untracked()
             .items()
             .into_iter()
             .filter(|item| item.kind == zdt_agent::thread::ItemKind::Diff)
@@ -1741,7 +1765,7 @@ impl AgentUi {
             std::rc::Rc::new(move |typed: String| {
                 if typed.trim().eq_ignore_ascii_case("y") {
                     surface.close_review();
-                    surface.inner.client.revert(thread, turn);
+                    surface.client_untracked().revert(thread, turn);
                 }
             }),
         );
@@ -1774,7 +1798,7 @@ impl AgentUi {
             Some(shell) if shell.root == root => Some(shell.id),
             _ => self.thread_in(&root).map(|shell| shell.id),
         };
-        self.inner.client.draft_commit(root.clone());
+        self.client_untracked().draft_commit(root.clone());
         self.inner
             .committing
             .set(Some(Committing { root, thread, push }));
@@ -1874,7 +1898,7 @@ impl AgentUi {
         } else {
             format!("{subject}\n\n{}", body.trim())
         };
-        self.inner.client.commit(
+        self.client_untracked().commit(
             opened.root,
             opened.thread,
             message,
@@ -1893,8 +1917,7 @@ impl AgentUi {
         from_origin: bool,
         instance: String,
     ) {
-        self.inner
-            .client
+        self.client_untracked()
             .create_worktree(root, base, from_origin, instance);
     }
 }

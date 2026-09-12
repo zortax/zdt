@@ -12,8 +12,9 @@
 use std::path::{Path, PathBuf};
 
 use crate::picker::{Deed, Picker, Row, Source, Target, Typed};
+use crate::remote::{Hosts, LinkState};
 use crate::session::host::SessionHost;
-use crate::session::{Session, SessionKey};
+use crate::session::{HostName, Session, SessionKey};
 
 /// Where a chosen session is shown.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -31,6 +32,8 @@ pub enum Where {
 const OPEN: &str = "\u{f0219}";
 /// And one that is only a directory on disk.
 const CLOSED: &str = "\u{f0770}";
+/// And a machine reached over ssh.
+const MACHINE: &str = "\u{f048b}";
 
 /// Opens the sessionizer.
 ///
@@ -60,13 +63,15 @@ pub fn open(session: &Session, place: Where) {
     let here = session.key().clone();
     picker.open(source(rows(&host, &[], &here, place), &host, place));
 
-    if places.is_empty() {
-        return;
-    }
-
     let (host, picker) = (host.clone(), picker.clone());
     zdt_view::detached(async move {
-        let scanned = zgui::task::blocking(move || scan(&places, depth, hidden)).await;
+        let mut scanned: Vec<SessionKey> = Vec::new();
+        if !places.is_empty() {
+            let found = zgui::task::blocking(move || scan(&places, depth, hidden)).await;
+            scanned.extend(found.into_iter().map(SessionKey::Local));
+        }
+        // The machines that are connected offer their directories too, each asked in turn.
+        scanned.extend(scan_machines(host.hosts()).await);
         // The picker may have been closed, or opened on something else, while this ran. Filling
         // in a list nobody is looking at would take somebody's other picker away.
         if picker
@@ -76,6 +81,42 @@ pub fn open(session: &Session, place: Where) {
             picker.open(source(rows(&host, &scanned, &here, place), &host, place));
         }
     });
+}
+
+/// The directories offered by every machine whose connection is up.
+async fn scan_machines(hosts: &Hosts) -> Vec<SessionKey> {
+    let settings = crate::settings::use_settings();
+    let mut found = Vec::new();
+    for link in hosts.links() {
+        if !matches!(link.state_untracked(), LinkState::Up) {
+            continue;
+        }
+        let name = link.name().clone();
+        let (places, depth, hidden) = settings.with_untracked(|config| {
+            let host = config
+                .remote
+                .hosts
+                .get(&name.0)
+                .cloned()
+                .unwrap_or_default();
+            (
+                host.paths.iter().map(PathBuf::from).collect::<Vec<_>>(),
+                host.depth,
+                host.hidden,
+            )
+        });
+        if places.is_empty() {
+            continue;
+        }
+        let Ok(directories) = link.machine().scan(places, depth, hidden).await else {
+            continue;
+        };
+        found.extend(directories.into_iter().map(|path| SessionKey::Remote {
+            host: name.clone(),
+            path,
+        }));
+    }
+    found
 }
 
 /// What the sessionizer calls itself.
@@ -90,6 +131,10 @@ fn source(rows: Vec<Row>, host: &SessionHost, place: Where) -> Source {
         // Any directory at all, typed in full. The configured places are a convenience and never
         // the whole of what can be opened.
         typed: Some(Typed::new(move |query| {
+            if let Some(key) = SessionKey::parse(query) {
+                show(&host, key, place);
+                return;
+            }
             let path = zdt_core::config::expand_home(query);
             match SessionKey::of(&path) {
                 Some(key) => {
@@ -115,44 +160,89 @@ fn source(rows: Vec<Row>, host: &SessionHost, place: Where) -> Source {
 /// A session that is open is worth more than a directory that is not: it has the buffers and the
 /// terminals somebody left there. Within each group the order is what the scan gave, which is
 /// alphabetical.
-fn rows(host: &SessionHost, scanned: &[PathBuf], here: &SessionKey, place: Where) -> Vec<Row> {
+fn rows(host: &SessionHost, scanned: &[SessionKey], here: &SessionKey, place: Where) -> Vec<Row> {
     let open = host.list_untracked();
     let mut rows: Vec<Row> = Vec::with_capacity(open.len() + scanned.len());
-    let mut seen: Vec<PathBuf> = Vec::with_capacity(open.len());
+    let mut seen: Vec<SessionKey> = Vec::with_capacity(open.len());
 
     for listed in &open {
-        let Some(path) = listed.key.path() else {
-            continue;
-        };
-        seen.push(path.to_path_buf());
+        seen.push(listed.key.clone());
         let mark = if &listed.key == here { "current" } else { "" };
-        let detail = match (listed.buffers, mark) {
+        let mut detail = match (listed.buffers, mark) {
             (_, "current") => "current".to_owned(),
             (1, _) => "1 buffer".to_owned(),
             (count, _) => format!("{count} buffers"),
         };
+        if let Some(name) = listed.key.host()
+            && let Some(link) = host.hosts().link(name)
+            && !matches!(link.state_untracked(), LinkState::Up)
+        {
+            detail = format!("{detail} \u{b7} {name} {}", link.state_untracked().word());
+        }
         rows.push(
-            Row::plain(label(path), reveal(host, listed.key.clone(), place))
-                .with_detail(detail)
-                .with_glyph(OPEN, "zdt-git-added"),
+            Row::plain(
+                label_for(&listed.key),
+                reveal(host, listed.key.clone(), place),
+            )
+            .with_detail(detail)
+            .with_glyph(OPEN, "zdt-git-added"),
         );
     }
 
-    for path in scanned {
-        if seen.iter().any(|held| held == path) {
+    for key in scanned {
+        if seen.contains(key) {
             continue;
         }
-        let Some(key) = SessionKey::of(path) else {
+        if key.is_local() && SessionKey::of(key.path()).is_none() {
             continue;
-        };
+        }
         rows.push(
-            Row::plain(label(path), reveal(host, key, place))
+            Row::plain(label_for(key), reveal(host, key.clone(), place))
                 .with_detail(String::new())
                 .with_glyph(CLOSED, "zui-color-muted-foreground"),
         );
     }
 
+    // Every machine the configuration names that is not up: one row that connects to it and
+    // opens this list again with its directories in it.
+    for name in host.hosts().configured() {
+        let state = host.hosts().link(&name).map(|link| link.state_untracked());
+        if matches!(state, Some(LinkState::Up)) {
+            continue;
+        }
+        let detail = match state {
+            None => "connect\u{2026}".to_owned(),
+            Some(LinkState::Connecting(_)) => "connecting\u{2026}".to_owned(),
+            Some(LinkState::Down { reason, .. }) => format!("down: {reason}"),
+            Some(LinkState::Failed(reason)) => format!("failed: {reason}"),
+            Some(LinkState::Up) => String::new(),
+        };
+        rows.push(
+            Row::plain(name.0.clone(), connect(host, name, place))
+                .with_detail(detail)
+                .with_glyph(MACHINE, "zui-color-muted-foreground"),
+        );
+    }
+
     rows
+}
+
+/// What a machine's row does: connect, and open this list again once it is up.
+fn connect(host: &SessionHost, name: HostName, place: Where) -> Target {
+    let host = host.clone();
+    Target::Run(Deed::new(move || {
+        let (host, name) = (host.clone(), name.clone());
+        let announcer = crate::session::use_session().map(|session| session.announcer().clone());
+        zdt_view::detached(async move {
+            if host.hosts().connect(&name, announcer).await.is_err() {
+                return;
+            }
+            let Some(session) = crate::session::use_session() else {
+                return;
+            };
+            open(&session, place);
+        });
+    }))
 }
 
 /// What a row does: put that directory's session on screen.
@@ -169,6 +259,25 @@ fn show(host: &SessionHost, key: SessionKey, place: Where) {
         Where::Here => host.reveal(key, &[]),
         Where::NewWindow => host.reveal_in_new_window(key, &[]),
     };
+}
+
+/// How a session is written in the list: its directory, with the machine in front when it is
+/// on one.
+fn label_for(key: &SessionKey) -> String {
+    match key.host() {
+        None => label(key.path()),
+        Some(host) => format!("{host}:{}", short(key.path())),
+    }
+}
+
+/// The last two components of `path`, as written on another machine.
+fn short(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    let parts: Vec<&str> = text.split('/').filter(|part| !part.is_empty()).collect();
+    if parts.len() <= 2 {
+        return text.into_owned();
+    }
+    parts[parts.len() - 2..].join("/")
 }
 
 /// How a directory is written in the list.

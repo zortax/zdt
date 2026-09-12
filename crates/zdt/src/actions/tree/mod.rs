@@ -124,6 +124,10 @@ pub(super) fn run(workspace: &Workspace, vim: &Vim, leaf: &str, args: &zdt_vim::
             self::git::run(workspace, &explorer, leaf);
         }
         "system_open" => {
+            if !explorer.machine().is_local() {
+                workspace.complain("the file is on another machine; nothing here can open it");
+                return;
+            }
             if let Some(row) = explorer.selected() {
                 let path = row.entry.path.clone();
                 zdt_view::detached(async move {

@@ -23,17 +23,19 @@ pub fn panel(
     vim: Vim,
     announcer: Announcer,
     status: crate::git::Status,
+    repository: bool,
 ) -> zdt_gitui::GitUi {
     // The tooling root, because a repository encloses the directory somebody opened as often as
     // it is that directory.
     let root = workspace.project().tooling_root().to_path_buf();
+    let machine = workspace.machine().clone();
     let host = Rc::new(Editor {
         vim,
         announcer,
         workspace,
         status,
     });
-    zdt_gitui::GitUi::new(&root, host)
+    zdt_gitui::GitUi::new(&root, repository, machine, host)
 }
 
 /// This editor, as the panel sees it.

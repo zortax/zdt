@@ -23,11 +23,12 @@ pub use crate::panel::modal::{GitModal, GitModalProps};
 /// find out which to build.
 pub(crate) const ROW: f32 = 22.0;
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use zdt_git::{Branch, Commit, Entry, FileDiff, Repo, Row};
+use zdt_git::{Branch, Commit, Entry, FileDiff, Row};
+use zdt_host::{GitRequest, GitResponse, Machine};
 use zgui::reactive::prelude::*;
 use zgui::reactive::{LocalStorage, RwSignal};
 
@@ -100,8 +101,12 @@ struct Inner {
     /// Taken once at construction. Every one of this panel's operations reports from inside a
     /// task, and a context looked up after an await is gone.
     host: Rc<dyn Host>,
-    /// The repository, when the project is in one.
-    repo: RefCell<Option<Repo>>,
+    /// Where the repository is looked for.
+    root: PathBuf,
+    /// Whether the project is in a repository at all.
+    repository: bool,
+    /// The machine the repository is on.
+    machine: Machine,
     /// Whether the modal is up. The tab is a buffer and is not this.
     open: RwSignal<bool, LocalStorage>,
     /// Which half is showing.
@@ -154,22 +159,24 @@ struct Inner {
     generation: Cell<u64>,
     /// The same, for the diff. Walking a list quickly must not draw a diff already left.
     diff_generation: Cell<u64>,
-    /// What is watching `.git`, held so that dropping this stops the watching.
-    watcher: RefCell<Option<zdt_view::Watcher>>,
+    /// Whether the panel has been opened at all, so a repository that moves is worth a read.
+    opened: Cell<bool>,
 }
 
 impl GitUi {
     /// Nothing read yet.
     ///
-    /// `root` is the directory the repository is looked for at. `host` is the application around
-    /// the panel; [`Nowhere`](crate::Nowhere) is the one that is nothing at all.
+    /// `root` is the directory the repository is looked for at, on `machine`; `repository` says
+    /// whether there is one. `host` is the application around the panel;
+    /// [`Nowhere`](crate::Nowhere) is the one that is nothing at all.
     #[must_use]
-    pub fn new(root: &Path, host: Rc<dyn Host>) -> Self {
-        let repo = Repo::open(root).ok();
+    pub fn new(root: &Path, repository: bool, machine: Machine, host: Rc<dyn Host>) -> Self {
         Self {
             inner: Rc::new(Inner {
                 host,
-                repo: RefCell::new(repo),
+                root: root.to_path_buf(),
+                repository,
+                machine,
                 open: RwSignal::new_local(false),
                 view: RwSignal::new_local(View::default()),
                 list: RwSignal::new_local(List::default()),
@@ -193,7 +200,7 @@ impl GitUi {
                 problem: RwSignal::new_local(None),
                 generation: Cell::new(0),
                 diff_generation: Cell::new(0),
-                watcher: RefCell::new(None),
+                opened: Cell::new(false),
             }),
         }
     }

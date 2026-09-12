@@ -18,7 +18,8 @@ use crate::session::host::SessionHost;
 /// Called from the application's context, above every window, so the connection outlives them
 /// all. The two effects started here are held by the application's scope on purpose.
 pub fn install(sessions: &SessionHost, settings: &crate::settings::Settings) {
-    let client = zdt_agent_client::AgentClient::install();
+    let client = zdt_agent_client::AgentClient::install(zdt_host::Machine::local());
+    sessions.set_local_agent(client.clone());
     let editor = std::rc::Rc::new(host::Editor::new(sessions.clone(), settings));
     let agent = zdt_agentui::AgentUi::new(client.clone(), editor);
 
@@ -41,8 +42,10 @@ pub fn install(sessions: &SessionHost, settings: &crate::settings::Settings) {
     // A thread the daemon just made is the one to look at: select it, follow it, and show the
     // chat. The shells and the answer race, so this waits for the row to arrive.
     let opening = {
-        let (client, agent) = (client.clone(), agent.clone());
+        let agent = agent.clone();
         RenderEffect::new(move |_| {
+            // Through the surface, so a session on another machine is followed the same way.
+            let client = agent.client();
             let Some(created) = client.created() else {
                 return;
             };
@@ -63,8 +66,9 @@ pub fn install(sessions: &SessionHost, settings: &crate::settings::Settings) {
     // the answer again: the rows land after the first window is drawn, and a directory whose
     // threads had not arrived yet would otherwise keep the answer it was given before them.
     let settling = {
-        let (client, agent) = (client.clone(), agent.clone());
+        let agent = agent.clone();
         RenderEffect::new(move |_| {
+            let client = agent.client();
             let _ = agent.here();
             let _ = client.threads();
             let _ = client.has_listed();

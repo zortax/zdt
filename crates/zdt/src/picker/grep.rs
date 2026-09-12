@@ -129,36 +129,26 @@ impl Picker {
         *self.inner.cancel.borrow_mut() = Some(cancel.clone());
 
         // Hits come back down a channel, and never through a posted closure. They are found on
-        // the walk's own threads, and everything on this side of the picker is `Rc` and belongs to
-        // the interface thread. A channel is the one shape that needs nothing of either.
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<zdt_core::search::Hit>>();
-        self.drain_hits(receiver, generation, limit, root.clone());
-
+        // the machine's own threads, and everything on this side of the picker is `Rc` and
+        // belongs to the interface thread. A channel is the one shape that needs nothing of
+        // either.
         let picker = self.clone();
         zdt_view::detached(async move {
-            let outcome = {
-                let (root, query, cancel) = (root.clone(), query.clone(), cancel.clone());
-                zgui::task::blocking(move || {
-                    zdt_core::search::grep::search(&root, &query, &cancel, |batch| {
-                        // A closed channel means nobody is listening any more, which is not worth
-                        // saying: the search is about to be cancelled for the same reason.
-                        let _ = sender.send(batch);
-                    })
-                })
-                .await
-            };
+            let started = picker
+                .inner
+                .workspace
+                .machine()
+                .grep(&root, query, cancel)
+                .await;
             if picker.inner.generation.get() != generation {
                 return;
             }
-            picker.inner.working.set(false);
-            // Nothing was found, so nothing replaced the last search's rows: they go now. Waiting
-            // until the end to say so is what keeps them on screen while there is still hope.
-            if picker.inner.stale.replace(false) {
-                picker.publish(Vec::new());
-                picker.inner.counts.set((0, 0));
-            }
-            if let Err(error) = outcome {
-                picker.inner.workspace.complain(error.to_string());
+            match started {
+                Ok(receiver) => picker.drain_hits(receiver, generation, limit, root),
+                Err(error) => {
+                    picker.inner.working.set(false);
+                    picker.inner.workspace.complain(error.to_string());
+                }
             }
         });
     }
@@ -166,10 +156,10 @@ impl Picker {
     /// Takes whatever the search has found and puts it on the screen, a few times a second.
     ///
     /// Batched. A grep over a large repository finds thousands of hits, and a signal written per
-    /// hit would be thousands of frames.
+    /// hit would be thousands of frames. The channel closing is the search ending.
     fn drain_hits(
         &self,
-        receiver: std::sync::mpsc::Receiver<Vec<zdt_core::search::Hit>>,
+        mut receiver: tokio::sync::mpsc::Receiver<Vec<zdt_core::search::Hit>>,
         generation: u64,
         limit: usize,
         root: std::path::PathBuf,
@@ -180,10 +170,23 @@ impl Picker {
         let picker = self.clone();
         let handle = timers.set_interval(POLL, move || {
             if picker.inner.generation.get() != generation {
+                *picker.inner.polling.borrow_mut() = None;
                 return;
             }
-            let rows: Vec<Row> = receiver
-                .try_iter()
+            let mut batches = Vec::new();
+            let mut ended = false;
+            loop {
+                match receiver.try_recv() {
+                    Ok(batch) => batches.push(batch),
+                    Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                    Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                        ended = true;
+                        break;
+                    }
+                }
+            }
+            let rows: Vec<Row> = batches
+                .into_iter()
                 .flatten()
                 .map(|hit| {
                     Row::file(hit.path, &root, Some(hit.line))
@@ -193,8 +196,15 @@ impl Picker {
                 .collect();
             picker.extend(rows, limit);
 
-            // The walk has finished and the channel is empty: there is nothing left to drain.
-            if !picker.inner.working.get_untracked() {
+            if ended {
+                picker.inner.working.set(false);
+                // Nothing was found, so nothing replaced the last search's rows: they go now.
+                // Waiting until the end to say so is what keeps them on screen while there is
+                // still hope.
+                if picker.inner.stale.replace(false) {
+                    picker.publish(Vec::new());
+                    picker.inner.counts.set((0, 0));
+                }
                 *picker.inner.polling.borrow_mut() = None;
             }
         });

@@ -69,6 +69,10 @@ fn new(workspace: &Workspace) {
     };
     let workspace = workspace.clone();
     prompt.ask("Session in", "", move |typed| {
+        if let Some(key) = crate::session::SessionKey::parse(typed) {
+            host.reveal(key, &[]);
+            return;
+        }
         let path = zdt_core::config::expand_home(typed);
         match crate::session::SessionKey::of(&path) {
             Some(key) => {
@@ -141,7 +145,7 @@ fn forget(workspace: &Workspace) {
         workspace.complain("there is nowhere sessions are kept");
         return;
     };
-    match crate::session::store::delete(&state, session.project().root()) {
+    match crate::session::store::delete(&state, session.key()) {
         Ok(()) => workspace.say(format!("forgot what {} had saved", session.name())),
         Err(error) => workspace.complain(error.to_string()),
     }

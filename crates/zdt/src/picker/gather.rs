@@ -48,10 +48,13 @@ impl Picker {
         self.inner.working.set(true);
         let picker = self.clone();
         zdt_view::detached(async move {
-            let walked = {
-                let root = root.clone();
-                zgui::task::blocking(move || zdt_core::search::files::walk(&root, walk)).await
-            };
+            let walked = picker
+                .inner
+                .workspace
+                .machine()
+                .walk_all(&root, walk)
+                .await
+                .unwrap_or_default();
             if picker.inner.generation.get() != generation {
                 return;
             }

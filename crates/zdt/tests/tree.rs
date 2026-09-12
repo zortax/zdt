@@ -53,7 +53,12 @@ impl Drop for Temp {
 fn open(window: &Window, root: &Path) -> Explorer {
     let explorer = window.scope.with(|| {
         let workspace = zdt::workspace::Workspace::new(zdt_core::Project::at(root));
-        let explorer = Explorer::new(root, Filter::default(), workspace.focus().clone());
+        let explorer = Explorer::new(
+            root,
+            Filter::default(),
+            workspace.focus().clone(),
+            zdt_host::Machine::local(),
+        );
         explorer.toggle();
         explorer
     });

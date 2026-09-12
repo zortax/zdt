@@ -93,6 +93,7 @@ mod tests {
         // code path through the editor.
         let mut transport = Rehearsed(vec![Response::Attached {
             dir: PathBuf::from("/x"),
+            key: String::new(),
             created: false,
             focused: true,
         }]);

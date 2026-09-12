@@ -7,9 +7,19 @@
 use std::path::{Path, PathBuf};
 
 use zgui::reactive::prelude::*;
-use zgui::task::{background, blocking};
 
 use crate::workspace::{BufferId, Workspace};
+
+/// Reads `path` through the machine it is on, into text.
+///
+/// The bytes cross; the decoding is done here, because it is the same wherever the file is.
+pub async fn load(
+    machine: &zdt_host::Machine,
+    path: &Path,
+) -> Result<zdt_core::fs::LoadedFile, zdt_host::HostError> {
+    let file = machine.read(path, None).await?;
+    zdt_core::fs::decode(&file.bytes, path).map_err(zdt_host::HostError::from)
+}
 
 /// Opens `path`, showing it in the focused window.
 ///
@@ -42,8 +52,7 @@ pub fn open_at(workspace: &Workspace, path: impl Into<PathBuf>, line: Option<u64
     // Detached: opening a file is often what closes the picker that asked for it, and a read
     // belonging to the picker would be cancelled before the buffer ever appeared.
     zdt_view::detached(async move {
-        let reading = path.clone();
-        let loaded = blocking(move || zdt_core::fs::load(&reading)).await;
+        let loaded = load(workspace.machine(), &path).await;
 
         match loaded {
             Ok(file) => {
@@ -186,8 +195,7 @@ fn reread(workspace: &Workspace, git: Option<&crate::git::Git>, buffer: BufferId
     let workspace = workspace.clone();
     let git = git.cloned();
     zdt_view::detached(async move {
-        let reading = path.clone();
-        let Ok(file) = blocking(move || zdt_core::fs::load(&reading)).await else {
+        let Ok(file) = load(workspace.machine(), &path).await else {
             return;
         };
         let held = document.text();
@@ -255,15 +263,18 @@ fn narrowed(held: &str, found: &str) -> Option<(std::ops::Range<usize>, String)>
 /// What the command line hands over. A directory is the project, and a path that is not there yet
 /// is a new file.
 pub fn open_argument(workspace: &Workspace, path: &Path) {
-    if path.is_dir() {
-        return;
-    }
-    if path.exists() {
-        open(workspace, path);
-    } else {
-        // A file that is not there yet: an empty buffer that knows where it will be written.
-        workspace.open_document(Some(path.to_path_buf()), zgui_editor::Document::new(""));
-    }
+    let (workspace, path) = (workspace.clone(), path.to_path_buf());
+    zdt_view::detached(async move {
+        match workspace.machine().stat(&path).await {
+            Ok(Some(stat)) if stat.directory => {}
+            Ok(Some(_)) => open(&workspace, path),
+            // A file that is not there yet: an empty buffer that knows where it will be written.
+            Ok(None) => {
+                workspace.open_document(Some(path), zgui_editor::Document::new(""));
+            }
+            Err(error) => workspace.complain(error.to_string()),
+        }
+    });
 }
 
 /// Writes `buffer` back to where it came from.
@@ -310,10 +321,8 @@ pub fn save_as(
     let workspace = workspace.clone();
     // Detached: `:wq` closes the window that asked, and a write cancelled half way is a file lost.
     zdt_view::detached(async move {
-        let writing = path.clone();
-        let written =
-            background(async move { zdt_core::fs::save(&writing, &text, encoding, line_ending) })
-                .await;
+        let bytes = zdt_core::fs::encode(&text, encoding, line_ending);
+        let written = workspace.machine().write(&path, bytes).await;
 
         match written {
             Ok(()) => {

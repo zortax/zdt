@@ -8,6 +8,7 @@ use crate::repo::{Error, Repo};
 
 /// One commit, as the panel draws it.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Commit {
     /// Its full identifier.
     pub id: String,

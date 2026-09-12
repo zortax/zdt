@@ -13,7 +13,7 @@
 //! for the same reason; everything else arrives behind, and the carets land as each editor
 //! mounts.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use slotmap::Key;
 use zgui::prelude::*;
@@ -61,15 +61,103 @@ impl Report {
     }
 }
 
+/// What a file looks like on its machine: its bytes and its stamp, or nothing when it is absent.
+pub type Fetch = Option<(Vec<u8>, DiskStamp)>;
+
+/// Files read ahead of a restore, by path.
+///
+/// A session on another machine reads what its splits show before the session is built, so the
+/// first frame is right there too. A local session reads as it goes and needs none of this.
+pub type Fetched = std::collections::HashMap<PathBuf, Fetch>;
+
+/// Reads `path` for a restore: from what was fetched ahead, or from this machine now.
+///
+/// A machine at the far end answers nothing here: what was not fetched ahead is read behind the
+/// first frame instead.
+fn fetch(machine: &zdt_host::Machine, fetched: &Fetched, path: &Path) -> Fetch {
+    if let Some(found) = fetched.get(path) {
+        return found.clone();
+    }
+    if !machine.is_local() {
+        return None;
+    }
+    fetch_now(machine, path)
+}
+
+/// Reads ahead what the session for `key` shows, from `machine`.
+///
+/// What a session on another machine does before it is built, so its first frame is right. The
+/// buffers its splits show are read in parallel; the rest fill in behind the first frame.
+pub async fn fetch_ahead(machine: &zdt_host::Machine, key: &crate::session::SessionKey) -> Fetched {
+    let mut fetched = Fetched::default();
+    let Some(snapshot) = crate::session::save::read_for(key) else {
+        return fetched;
+    };
+    let showing: Vec<usize> = snapshot
+        .windows
+        .iter()
+        .filter_map(|window| window.current.map(|at| at as usize))
+        .collect();
+    let paths: Vec<PathBuf> = showing
+        .into_iter()
+        .filter_map(|at| snapshot.buffers.get(at))
+        .filter(|buffer| buffer.kind == BufferSort::Text)
+        .filter_map(|buffer| buffer.path.clone())
+        .collect();
+    let reads = paths.iter().map(|path| async move {
+        let read = machine.read(path, None).await;
+        let found = read.ok().map(|file| {
+            let stamp = crate::session::capture::stamp_of(&file.bytes, file.mtime_ms);
+            (file.bytes.into_inner(), stamp)
+        });
+        (path.clone(), found)
+    });
+    for (path, found) in futures_join_all(reads).await {
+        fetched.insert(path, found);
+    }
+    fetched
+}
+
+/// Every future's answer, in order.
+async fn futures_join_all<F: std::future::Future>(
+    futures: impl IntoIterator<Item = F>,
+) -> Vec<F::Output> {
+    let mut out = Vec::new();
+    for future in futures {
+        out.push(future.await);
+    }
+    out
+}
+
+/// Reads `path` from its machine, on the calling thread.
+fn fetch_now(machine: &zdt_host::Machine, path: &Path) -> Fetch {
+    match machine.call_blocking(zdt_host::Request::Read {
+        path: path.to_path_buf(),
+        limit: None,
+    }) {
+        Ok(zdt_host::Response::File(file)) => {
+            let stamp = crate::session::capture::stamp_of(&file.bytes, file.mtime_ms);
+            Some((file.bytes.into_inner(), stamp))
+        }
+        _ => None,
+    }
+}
+
 /// Puts `snapshot` back into `session`, and answers what could not be done.
 ///
-/// Synchronous as far as the first frame goes; the rest arrives behind it.
-pub fn apply(session: &Session, snapshot: &Snapshot, views: &mut Views) -> Report {
+/// Synchronous as far as the first frame goes; the rest arrives behind it. `fetched` holds what
+/// was read ahead for the buffers on screen.
+pub fn apply(
+    session: &Session,
+    snapshot: &Snapshot,
+    fetched: &Fetched,
+    views: &mut Views,
+) -> Report {
     let mut report = Report::default();
     let workspace = session.workspace();
     let directory = session
         .state()
-        .map(|state| store::directory_for(&state, session.project().root()));
+        .map(|state| store::directory_for(&state, session.key()));
 
     // Which splits show which buffers, so the ones on screen can be read now and the rest later.
     let showing: Vec<u32> = snapshot
@@ -90,6 +178,7 @@ pub fn apply(session: &Session, snapshot: &Snapshot, views: &mut Views) -> Repor
                     at,
                     visible,
                     directory.as_deref(),
+                    fetched,
                     &mut report,
                 ))
             }
@@ -196,20 +285,27 @@ fn open_text(
     at: usize,
     visible: bool,
     directory: Option<&std::path::Path>,
+    fetched: &Fetched,
     report: &mut Report,
 ) -> BufferId {
     let buffer = &snapshot.buffers[at];
     let workspace = session.workspace();
 
     // A buffer nobody is looking at opens as a placeholder with the right path, so the buffer
-    // line and the pickers are correct on the first frame, and fills in behind.
-    if !visible {
+    // line and the pickers are correct on the first frame, and fills in behind. So does one on
+    // another machine that was not read ahead.
+    let ahead = buffer
+        .path
+        .as_deref()
+        .is_none_or(|path| session.machine().is_local() || fetched.contains_key(path));
+    if !visible || !ahead {
         let id = workspace.open_document(buffer.path.clone(), zgui_editor::Document::new(""));
         fill_in(session, snapshot, at, id, directory.map(PathBuf::from));
         return id;
     }
 
-    let read = read_now(buffer, directory);
+    let machine = session.machine();
+    let read = read_now(buffer, directory, &|path| fetch(machine, fetched, path));
     match read.outcome {
         Outcome::Conflicted => {
             if let Some(path) = buffer.path.clone() {
@@ -278,20 +374,18 @@ enum Outcome {
 fn read_now(
     buffer: &crate::session::schema::BufferSnapshot,
     directory: Option<&std::path::Path>,
+    fetch: &dyn Fn(&Path) -> Fetch,
 ) -> Read {
     let blob = directory
         .zip(buffer.content.as_ref())
         .and_then(|(directory, held)| store::read_blob(directory, held));
     let stored = buffer.disk.unwrap_or_default();
-    let now = buffer
-        .path
-        .as_deref()
-        .map_or_else(DiskStamp::default, crate::session::capture::stamp);
+    let found = buffer.path.as_deref().and_then(fetch);
+    let now = found
+        .as_ref()
+        .map_or_else(DiskStamp::default, |(_, stamp)| *stamp);
 
-    let on_disk = buffer
-        .path
-        .as_deref()
-        .and_then(|path| std::fs::read_to_string(path).ok());
+    let on_disk = found.and_then(|(bytes, _)| String::from_utf8(bytes).ok());
 
     let Some(blob) = blob else {
         return Read {
@@ -358,10 +452,13 @@ fn fill_in(
 ) {
     let buffer = snapshot.buffers[at].clone();
     let workspace = session.workspace().clone();
+    let machine = session.machine().clone();
 
     zdt_view::detached(async move {
         let read = zgui::task::blocking(move || {
-            let read = read_now(&buffer, directory.as_deref());
+            let read = read_now(&buffer, directory.as_deref(), &|path| {
+                fetch_now(&machine, path)
+            });
             (buffer.path.clone(), read.document.text(), read.dirty)
         })
         .await;

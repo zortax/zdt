@@ -60,12 +60,18 @@ fn the_panel_this_editor_builds_says_when_there_is_no_repository() {
         zdt::workspace::provide(workspace.clone());
         let vim = zdt::vim::Vim::new(workspace.clone(), settings, zdt::keymaps::Keymaps::new());
         zgui::reactive::provide_local_context(vim.clone());
-        let status = zdt::git::Status::new(&directory, zdt_view::Clock::new());
+        let status = zdt::git::Status::new(
+            &directory,
+            false,
+            zdt_host::Machine::local(),
+            zdt_view::Clock::new(),
+        );
         let panel = zdt::git::panel(
             workspace.clone(),
             vim,
             zdt::notify::Announcer::new(),
             status,
+            false,
         );
         assert!(!panel.is_repository(), "the directory has no repository");
         panel.open();

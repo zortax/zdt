@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use zdt_git::Repo;
 use zgui::reactive::prelude::*;
 use zgui::reactive::{LocalStorage, RwSignal};
 
@@ -22,6 +21,8 @@ pub struct Head {
 struct Inner {
     /// Where the repository is looked for.
     root: PathBuf,
+    /// The machine the repository is on.
+    machine: zdt_host::Machine,
     /// What the corner shows: a branch name, or a short commit when the head is detached.
     label: RwSignal<Option<String>, LocalStorage>,
 }
@@ -33,10 +34,15 @@ impl Head {
     /// at the moment it is built is which branch it is on, and a corner that fills in one frame
     /// late is a corner that flickers on every start.
     #[must_use]
-    pub fn new(root: impl Into<PathBuf>, label: Option<String>) -> Self {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        label: Option<String>,
+        machine: zdt_host::Machine,
+    ) -> Self {
         Self {
             inner: Rc::new(Inner {
                 root: root.into(),
+                machine,
                 label: RwSignal::new_local(label),
             }),
         }
@@ -50,16 +56,21 @@ impl Head {
 
     /// Reads `HEAD` again.
     ///
-    /// On a worker: opening a repository reads files, and the header must not wait on one.
+    /// Through the machine: opening a repository reads files, and the header must not wait on
+    /// one.
     pub fn refresh(&self) {
         let root = self.inner.root.clone();
         let head = self.clone();
         zdt_view::detached(async move {
-            let found = zgui::task::blocking(move || {
-                let repo = Repo::open(&root).ok()?;
-                zdt_git::head(&repo).ok().map(|head| head.label())
-            })
-            .await;
+            let found = match head
+                .inner
+                .machine
+                .git(zdt_host::GitRequest::Head { root })
+                .await
+            {
+                Ok(zdt_host::GitResponse::Head(found)) => found.map(|head| head.label()),
+                _ => None,
+            };
 
             if head.inner.label.get_untracked() != found {
                 head.inner.label.set(found);

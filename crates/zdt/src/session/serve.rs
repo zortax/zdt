@@ -14,7 +14,6 @@
 //! interface thread, and the answer goes back the same way. The same shape the language layer
 //! uses for what a server says unasked.
 
-use std::path::PathBuf;
 use std::sync::mpsc::{Sender, channel};
 
 use zdt_ipc::{Request, Response, SessionInfo, VERSION, frame};
@@ -67,7 +66,8 @@ impl SessionHost {
                     .list_untracked()
                     .into_iter()
                     .map(|listed| SessionInfo {
-                        dir: listed.key.path().map(PathBuf::from).unwrap_or_default(),
+                        dir: listed.key.path().to_path_buf(),
+                        key: listed.key.to_string(),
                         name: listed.name,
                         buffers: listed.buffers,
                         attached: listed.attached,
@@ -76,18 +76,20 @@ impl SessionHost {
             },
             Request::Attach {
                 dir,
+                key,
                 files,
                 new_window,
-            } => match SessionKey::of(&dir) {
+            } => match key_of(&key, &dir) {
                 Some(key) => {
                     let revealed = if new_window {
-                        self.reveal_in_new_window(key, &files)
+                        self.reveal_in_new_window(key.clone(), &files)
                     } else {
-                        self.reveal(key, &files)
+                        self.reveal(key.clone(), &files)
                     };
                     Response::Attached {
                         dir,
-                        created: revealed == Revealed::Opened,
+                        key: key.to_string(),
+                        created: matches!(revealed, Revealed::Opened | Revealed::Connecting),
                         focused: revealed == Revealed::Focused,
                     }
                 }
@@ -95,20 +97,30 @@ impl SessionHost {
                     reason: format!("{} is not a directory", dir.display()),
                 },
             },
-            Request::Kill { dir } => match SessionKey::of(&dir).and_then(|key| self.find(&key)) {
-                Some(id) if self.kill(id) => Response::Killed { dir },
-                Some(_) => Response::Refused {
-                    reason: "that is the only session".to_owned(),
-                },
-                None => Response::Refused {
-                    reason: format!("{} is not open", dir.display()),
-                },
-            },
+            Request::Kill { dir, key } => {
+                match key_of(&key, &dir).and_then(|key| self.find(&key)) {
+                    Some(id) if self.kill(id) => Response::Killed { dir },
+                    Some(_) => Response::Refused {
+                        reason: "that is the only session".to_owned(),
+                    },
+                    None => Response::Refused {
+                        reason: format!("{} is not open", dir.display()),
+                    },
+                }
+            }
             Request::Hello { .. } => Response::Refused {
                 reason: "already said hello".to_owned(),
             },
         }
     }
+}
+
+/// The key a client named: the written form when it sent one, the directory otherwise.
+fn key_of(key: &str, dir: &std::path::Path) -> Option<SessionKey> {
+    if key.is_empty() {
+        return SessionKey::of(dir);
+    }
+    SessionKey::parse(key).or_else(|| SessionKey::of(std::path::Path::new(key)))
 }
 
 /// Takes clients one at a time, for as long as the socket is there.

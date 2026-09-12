@@ -120,6 +120,8 @@ fn gutter_of(numbers: zdt_core::config::LineNumbers) -> GutterMode {
 }
 
 /// One buffer, as one window shows it.
+// The list macro takes a closure by construction, so the one it is handed here is not redundant.
+#[allow(clippy::redundant_closure)]
 #[component]
 fn BufferView(
     /// Which window it is in.
@@ -465,12 +467,18 @@ fn BufferView(
         .any(),
         // The emulator hides itself when its window is showing something else, for the same
         // reason an editor does: a terminal taken out of the tree is a program shut down.
-        BufferKind::Terminal { .. } => view! {
-            box(class = "pane__buffer") {
-                Emulator(buffer = buffer, window = Some(window))
+        BufferKind::Terminal { .. } => {
+            let terminals = crate::terminals::use_terminals();
+            let epochs = move || vec![terminals.epoch(buffer)];
+            view! {
+                box(class = "pane__buffer") {
+                    for _epoch in move || epochs(), key = |epoch: &u64| *epoch {
+                        Emulator(buffer = buffer, window = Some(window))
+                    }
+                }
             }
+            .any()
         }
-        .any(),
         // A panel is a page: no editor, no decorations, nothing to save. It is a buffer so that
         // the buffer line, the splits and every key that walks between tabs work on it without
         // being told about it.

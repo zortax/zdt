@@ -12,8 +12,8 @@ impl GitUi {
             return;
         }
         self.inner.open.set(true);
+        self.inner.opened.set(true);
         self.refresh();
-        self.watch();
     }
 
     /// Puts the modal away.
@@ -39,8 +39,8 @@ impl GitUi {
         }
         self.close();
         self.inner.host.open_as_tab();
+        self.inner.opened.set(true);
         self.refresh();
-        self.watch();
     }
 
     /// Shows one particular half, which is what `1` and `2` do.

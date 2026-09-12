@@ -51,18 +51,34 @@ slotmap::new_key_type! {
     pub struct SessionId;
 }
 
-/// What names a session.
+/// What a machine at the far end of a connection is called.
 ///
-/// An enum with one variant, because a session on another machine is a second variant and every
-/// comparison in the registry has to keep working when it arrives.
+/// The name in `[remote.hosts.<name>]`, or an ssh target written straight out.
+#[derive(Clone, PartialEq, Eq, Hash, Debug, PartialOrd, Ord)]
+pub struct HostName(pub String);
+
+impl std::fmt::Display for HostName {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str(&self.0)
+    }
+}
+
+/// What names a session.
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
 pub enum SessionKey {
     /// A directory on this machine, canonical.
     Local(PathBuf),
+    /// A directory on another machine.
+    Remote {
+        /// Which machine.
+        host: HostName,
+        /// Where on it. Canonical once the machine has answered; as typed before.
+        path: PathBuf,
+    },
 }
 
 impl SessionKey {
-    /// The key for `dir`, or nothing when it is not a directory.
+    /// The key for `dir` on this machine, or nothing when it is not a directory.
     ///
     /// Canonical, so that a relative path, a trailing separator and a symbolic link all reach the
     /// same session. Two names for one directory must not be two sessions over one set of files.
@@ -72,22 +88,89 @@ impl SessionKey {
         real.is_dir().then_some(Self::Local(real))
     }
 
-    /// The directory, for a key that names one on this machine.
+    /// The key for `dir` on `host`, or on this machine when there is no host.
+    ///
+    /// A remote path is taken as written: only the machine it is on can say what it really is.
     #[must_use]
-    pub fn path(&self) -> Option<&Path> {
+    pub fn on(host: Option<&HostName>, dir: &Path) -> Option<Self> {
+        match host {
+            None => Self::of(dir),
+            Some(host) => Some(Self::Remote {
+                host: host.clone(),
+                path: dir.to_path_buf(),
+            }),
+        }
+    }
+
+    /// A key written as `[user@]name:/path` or `name:~/path`, or nothing when `text` is not one.
+    ///
+    /// The path has to begin with `/` or `~`, so `a:b` is never a machine and a local directory
+    /// with a colon in its name is left to [`Self::of`].
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (host, path) = text.split_once(':')?;
+        if host.is_empty()
+            || !host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@'))
+        {
+            return None;
+        }
+        if !(path.starts_with('/') || path.starts_with('~')) {
+            return None;
+        }
+        Some(Self::Remote {
+            host: HostName(host.to_owned()),
+            path: PathBuf::from(path),
+        })
+    }
+
+    /// The directory.
+    #[must_use]
+    pub fn path(&self) -> &Path {
         match self {
-            Self::Local(path) => Some(path),
+            Self::Local(path) | Self::Remote { path, .. } => path,
+        }
+    }
+
+    /// Which machine, when it is not this one.
+    #[must_use]
+    pub fn host(&self) -> Option<&HostName> {
+        match self {
+            Self::Local(_) => None,
+            Self::Remote { host, .. } => Some(host),
+        }
+    }
+
+    /// Whether the directory is on this machine.
+    #[must_use]
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local(_))
+    }
+
+    /// The same directory, under the path the machine answered.
+    #[must_use]
+    pub fn resolved(&self, path: PathBuf) -> Self {
+        match self {
+            Self::Local(_) => Self::Local(path),
+            Self::Remote { host, .. } => Self::Remote {
+                host: host.clone(),
+                path,
+            },
         }
     }
 
     /// What to call it, for a picker row and a title bar.
     #[must_use]
     pub fn name(&self) -> String {
+        let path = self.path();
+        let leaf = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
         match self {
-            Self::Local(path) => path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned()),
+            Self::Local(_) => leaf,
+            Self::Remote { host, .. } => format!("{leaf} ({host})"),
         }
     }
 }
@@ -96,6 +179,7 @@ impl std::fmt::Display for SessionKey {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Local(path) => write!(out, "{}", path.display()),
+            Self::Remote { host, path } => write!(out, "{host}:{}", path.display()),
         }
     }
 }
@@ -112,6 +196,12 @@ struct Inner {
     id: SessionId,
     key: SessionKey,
     project: Project,
+    /// The machine the files are on.
+    machine: zdt_host::Machine,
+    /// The connection to it, when it is another machine.
+    link: Option<crate::remote::Link>,
+    /// What the machine said the directory is.
+    resolved: zdt_host::Resolved,
     /// Everything below was made under this, and dies only when the session is killed.
     ///
     /// A child of the application's scope, and never of a window's. A signal made under a window
@@ -157,15 +247,25 @@ impl Session {
     /// The order here is load-bearing and is the order the editor was built in before sessions
     /// existed: the workspace before anything that reads it, the servers before the suggestions
     /// that hold one, and the git panel after the layer that answers its keys.
-    pub(crate) fn build(id: SessionId, key: SessionKey, global: &Global, owner: Owner) -> Self {
-        let project = key
-            .path()
-            .map_or_else(|| Project::at("."), Project::session);
+    // Every part a session is made from, named: a struct of them would be this list under another
+    // name.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
+        id: SessionId,
+        key: SessionKey,
+        machine: zdt_host::Machine,
+        link: Option<crate::remote::Link>,
+        resolved: zdt_host::Resolved,
+        fetched: crate::session::restore::Fetched,
+        global: &Global,
+        owner: Owner,
+    ) -> Self {
+        let project = resolved.project();
         let clock = zdt_view::Clock::new();
         let announcer = Announcer::new();
 
         let inner = owner.with(|| {
-            let workspace = Workspace::new(project.clone());
+            let workspace = Workspace::on(project.clone(), machine.clone());
             let vim = Vim::new(
                 workspace.clone(),
                 global.settings().clone(),
@@ -175,6 +275,7 @@ impl Session {
                 project.root().to_path_buf(),
                 global.tree_filter(),
                 workspace.focus().clone(),
+                machine.clone(),
             );
             let terminals = Terminals::new(workspace.clone(), global.settings().clone());
             let cmdline = CommandLine::new(workspace.clone());
@@ -191,20 +292,32 @@ impl Session {
             // What git says about the open files, what it says about every path in the tree, and
             // the panel that shows the rest of it.
             let git = Git::new(workspace.clone(), clock.clone());
-            let status = crate::git::Status::new(project.root().to_path_buf(), clock.clone());
-            let head =
-                crate::git::Head::new(project.tooling_root().to_path_buf(), project.git_branch());
+            let status = crate::git::Status::new(
+                project.root().to_path_buf(),
+                resolved.is_repository(),
+                machine.clone(),
+                clock.clone(),
+            );
+            let head = crate::git::Head::new(
+                project.tooling_root().to_path_buf(),
+                resolved.git_branch.clone(),
+                machine.clone(),
+            );
             let gitui = crate::git::panel(
                 workspace.clone(),
                 vim.clone(),
                 announcer.clone(),
                 status.clone(),
+                resolved.is_repository(),
             );
 
             Inner {
                 id,
                 key,
                 project,
+                machine,
+                link,
+                resolved,
                 owner: owner.clone(),
                 clock: clock.clone(),
                 announcer: announcer.clone(),
@@ -244,7 +357,7 @@ impl Session {
             // The map is taken out rather than borrowed: putting a session back opens buffers,
             // and a buffer's editor records where it is looking through this same cache.
             let mut views = crate::session::capture::Views::default();
-            let report = crate::session::restore::apply(&session, snapshot, &mut views);
+            let report = crate::session::restore::apply(&session, snapshot, &fetched, &mut views);
             session.inner.views.borrow_mut().extend(views);
             if let Some(said) = report.say() {
                 announcer.warn(said);
@@ -304,10 +417,12 @@ impl Session {
                 &inner.git,
                 &inner.status,
                 &inner.head,
+                &inner.gitui,
                 &inner.clock,
+                inner.resolved.dot_git.clone(),
             )
         });
-        *inner.disk.borrow_mut() = disk;
+        *inner.disk.borrow_mut() = Some(disk);
     }
 
     /// Which session this is.
@@ -326,6 +441,55 @@ impl Session {
     #[must_use]
     pub fn project(&self) -> &Project {
         &self.inner.project
+    }
+
+    /// The machine the files are on.
+    #[must_use]
+    pub fn machine(&self) -> &zdt_host::Machine {
+        &self.inner.machine
+    }
+
+    /// What the machine said the directory is.
+    #[must_use]
+    pub fn resolved(&self) -> &zdt_host::Resolved {
+        &self.inner.resolved
+    }
+
+    /// The connection to the machine, when it is another one.
+    #[must_use]
+    pub fn link(&self) -> Option<&crate::remote::Link> {
+        self.inner.link.as_ref()
+    }
+
+    /// Where the connection is, when there is one. Tracked.
+    #[must_use]
+    pub fn link_state(&self) -> Option<crate::remote::LinkState> {
+        self.inner.link.as_ref().map(crate::remote::Link::state)
+    }
+
+    /// Puts everything that lived on the connection back, after it came back.
+    ///
+    /// The watch, the servers and the terminals died with it. The buffers did not: what they
+    /// hold is here, and what is on the machine is read again under every clean one.
+    pub fn reconnect(&self) {
+        let inner = &self.inner;
+        let disk = inner.owner.with(|| {
+            crate::disk::Disk::follow(
+                &inner.workspace,
+                &inner.explorer,
+                &inner.git,
+                &inner.status,
+                &inner.head,
+                &inner.gitui,
+                &inner.clock,
+                inner.resolved.dot_git.clone(),
+            )
+        });
+        *inner.disk.borrow_mut() = Some(disk.clone());
+        disk.reread_all();
+        inner.language.restart_all();
+        inner.terminals.restart_all();
+        inner.explorer.refresh();
     }
 
     /// What it is called, for a title bar and a picker row.
@@ -559,5 +723,24 @@ mod tests {
     fn the_name_is_the_last_component() {
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         assert_eq!(SessionKey::of(here).expect("a directory").name(), "zdt");
+    }
+
+    #[test]
+    fn a_machine_and_a_path_parse_and_print_the_same() {
+        let key = SessionKey::parse("box:/home/leo/work").expect("a remote key");
+        assert_eq!(key.host().map(|host| host.0.as_str()), Some("box"));
+        assert_eq!(key.path(), std::path::Path::new("/home/leo/work"));
+        assert_eq!(key.to_string(), "box:/home/leo/work");
+        assert_eq!(key.name(), "work (box)");
+        assert!(SessionKey::parse("me@box:~/work").is_some());
+        assert!(SessionKey::parse("box:").is_none(), "a path is needed");
+        assert!(
+            SessionKey::parse("a:b").is_none(),
+            "a relative path is not a machine"
+        );
+        assert!(
+            SessionKey::parse("./a:/x").is_none(),
+            "a local path stays local"
+        );
     }
 }

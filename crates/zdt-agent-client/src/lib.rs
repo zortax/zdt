@@ -80,9 +80,6 @@ const RETRY_FLOOR: Duration = Duration::from_millis(500);
 /// The longest the retry pause grows to.
 const RETRY_CEILING: Duration = Duration::from_secs(5);
 
-/// How long a freshly spawned daemon is given before spawning is considered again.
-const SPAWN_PATIENCE: Duration = Duration::from_secs(3);
-
 /// The daemon, as a handle.
 ///
 /// Cloning one is cloning a handle: every clone reads the same connection.
@@ -92,6 +89,8 @@ pub struct AgentClient {
 }
 
 struct Inner {
+    /// The machine the daemon runs on.
+    machine: zdt_host::Machine,
     /// Whether the daemon is on the other end right now.
     connected: RwSignal<bool, LocalStorage>,
     /// Whether the daemon has said what threads there are, at least once.
@@ -147,13 +146,14 @@ struct Inner {
 }
 
 impl AgentClient {
-    /// A client that is not connected yet, already trying.
+    /// A client that is not connected yet, already trying to reach the daemon on `machine`.
     ///
     /// Made in the application's scope, above every window, so the connection outlives them all.
     #[must_use]
-    pub fn install() -> Self {
+    pub fn install(machine: zdt_host::Machine) -> Self {
         let client = Self {
             inner: Rc::new(Inner {
+                machine,
                 connected: RwSignal::new_local(false),
                 listed: RwSignal::new_local(false),
                 threads: RwSignal::new_local(Vec::new()),
@@ -183,6 +183,18 @@ impl AgentClient {
     }
 
     // ---- What the interface reads ------------------------------------------------------------
+
+    /// The machine the daemon runs on.
+    #[must_use]
+    pub fn machine(&self) -> &zdt_host::Machine {
+        &self.inner.machine
+    }
+
+    /// Whether `other` is a handle on this same connection.
+    #[must_use]
+    pub fn is(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
 
     /// Whether the daemon is there. Tracked.
     #[must_use]
@@ -648,29 +660,15 @@ impl AgentClient {
         }
     }
 
-    /// One try at reaching a daemon, spawning one when nothing answers.
+    /// One try at reaching the daemon, spawning one when nothing answers.
     async fn connect(
         &self,
         last_spawn: &mut Option<std::time::Instant>,
-    ) -> Option<tokio::net::UnixStream> {
-        let Some(directory) = zdt_ipc::client::directory() else {
-            self.stand("there is no runtime directory for the daemon's socket");
-            return None;
-        };
-        let socket = directory.join("agentd.sock");
-        match tokio::net::UnixStream::connect(&socket).await {
+    ) -> Option<zdt_host::machine::Stream> {
+        match self.inner.machine.connect_agent(last_spawn).await {
             Ok(stream) => Some(stream),
-            Err(_) => {
-                let cooled = last_spawn.is_none_or(|when| when.elapsed() > SPAWN_PATIENCE);
-                if cooled {
-                    *last_spawn = Some(std::time::Instant::now());
-                    match spawn_daemon() {
-                        Ok(program) => {
-                            self.stand(&format!("starting {program}\u{2026}"));
-                        }
-                        Err(said) => self.stand(&said),
-                    }
-                }
+            Err(said) => {
+                self.stand(&said);
                 None
             }
         }
@@ -688,8 +686,8 @@ impl AgentClient {
     }
 
     /// One connection, from hello to hangup.
-    async fn converse(&self, stream: tokio::net::UnixStream) {
-        let (mut reading, mut writing) = stream.into_split();
+    async fn converse(&self, stream: zdt_host::machine::Stream) {
+        let (mut reading, mut writing) = tokio::io::split(stream);
 
         let hello = ClientMsg::Hello {
             version: VERSION,
@@ -704,7 +702,9 @@ impl AgentClient {
                 // A daemon left over from an older build. It is asked to stop in its own
                 // dialect, and the retry loop starts a fresh one.
                 self.stand(&format!("{reason}; restarting the daemon"));
-                retire_old_daemon().await;
+                if self.inner.machine.is_local() {
+                    zdt_host::agent::retire_old_daemon().await;
+                }
                 return;
             }
             _ => return,
@@ -947,112 +947,10 @@ impl AgentClient {
     }
 }
 
-/// Asks the running daemon to stop, running turns included.
+/// Asks the running daemon on this machine to stop, running turns included.
 ///
 /// For the editor's own exit, when the configuration says the daemon goes with it. Nothing is
 /// started: no daemon means nothing to stop.
 pub async fn stop_running_daemon() {
-    let Some(directory) = zdt_ipc::client::directory() else {
-        return;
-    };
-    let Ok(stream) = tokio::net::UnixStream::connect(directory.join("agentd.sock")).await else {
-        return;
-    };
-    let (mut reading, mut writing) = stream.into_split();
-    let hello = ClientMsg::Hello {
-        version: zdt_agent::VERSION,
-        pid: std::process::id(),
-    };
-    if wire::write(&mut writing, &hello).await.is_err() {
-        return;
-    }
-    if !matches!(
-        wire::read::<ServerMsg>(&mut reading).await,
-        Ok(ServerMsg::Welcome { .. })
-    ) {
-        return;
-    }
-    let _ = wire::write(&mut writing, &ClientMsg::Shutdown).await;
-}
-
-/// Asks a daemon from an older build to stop, in the oldest dialect there was.
-///
-/// Every version so far takes a matching hello followed by a shutdown, and version 1 is the
-/// floor: whatever is running, one of the two hellos this client can speak reaches it.
-async fn retire_old_daemon() {
-    let Some(directory) = zdt_ipc::client::directory() else {
-        return;
-    };
-    let Ok(stream) = tokio::net::UnixStream::connect(directory.join("agentd.sock")).await else {
-        return;
-    };
-    let (mut reading, mut writing) = stream.into_split();
-    let hello = ClientMsg::Hello {
-        version: 1,
-        pid: std::process::id(),
-    };
-    if wire::write(&mut writing, &hello).await.is_err() {
-        return;
-    }
-    if !matches!(
-        wire::read::<ServerMsg>(&mut reading).await,
-        Ok(ServerMsg::Welcome { .. })
-    ) {
-        return;
-    }
-    let _ = wire::write(&mut writing, &ClientMsg::Shutdown).await;
-}
-
-/// Starts `zdt-agentd`, preferring the binary installed beside this one.
-///
-/// Its output goes to the agent log directory, because a daemon spawned from a windowed editor
-/// has no terminal to speak to. Answers what was started, or what to tell the person: a daemon
-/// that cannot be started is a fact for the sidebar, never only a line in a log nobody reads.
-fn spawn_daemon() -> Result<String, String> {
-    let sibling = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.join("zdt-agentd")))
-        .filter(|path| path.is_file());
-    let program = sibling.unwrap_or_else(|| PathBuf::from("zdt-agentd"));
-
-    let log = zdt_core::state::State::discover().map(|state| state.agent().join("logs"));
-    let output = log.and_then(|directory| {
-        std::fs::create_dir_all(&directory).ok()?;
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(directory.join("daemon.log"))
-            .ok()
-    });
-
-    let mut command = std::process::Command::new(&program);
-    command
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null());
-    // Its own process group: a Ctrl+C on the terminal that launched the editor reaches the
-    // editor's group whole, and the daemon is meant to outlive the editor.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        command.process_group(0);
-    }
-    // The daemon speaks on stderr; a daemon spawned from a windowed editor speaks into the log.
-    match output {
-        Some(file) => {
-            command.stderr(std::process::Stdio::from(file));
-        }
-        None => {
-            command.stderr(std::process::Stdio::null());
-        }
-    }
-    match command.spawn() {
-        Ok(_) => Ok(program.display().to_string()),
-        Err(error) => {
-            tracing::warn!("cannot start {}: {error}", program.display());
-            Err(format!(
-                "cannot start {}: {error}; build zdt-agentd and put it beside zdt or on the search path",
-                program.display()
-            ))
-        }
-    }
+    zdt_host::agent::stop_running_daemon().await;
 }

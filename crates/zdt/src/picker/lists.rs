@@ -131,10 +131,7 @@ impl Picker {
 
         self.inner.working.set(true);
         zdt_view::detached(async move {
-            let listed = {
-                let root = root.clone();
-                zgui::task::blocking(move || git_files(&root)).await
-            };
+            let listed = git_files(picker.inner.workspace.machine(), &root).await;
             if picker.inner.generation.get() != generation {
                 return;
             }

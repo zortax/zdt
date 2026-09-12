@@ -61,6 +61,55 @@ pub fn Chrome() -> impl IntoView {
         move || workspace.order()
     };
 
+    // Which machine the session is on, when it is not this one, and whether it can be reached.
+    // A press on a connection that is down tries it again now.
+    let session = crate::session::use_session();
+    let link = session.as_ref().and_then(|session| session.link().cloned());
+    let host_shown = {
+        let link = link.clone();
+        move || link.is_none().then(|| "none".to_owned())
+    };
+    let host_state = {
+        let link = link.clone();
+        move || link.as_ref().map(|link| link.state().word().to_owned())
+    };
+    let host_name = link
+        .as_ref()
+        .map(|link| link.name().to_string())
+        .unwrap_or_default();
+    let host_label = {
+        let link = link.clone();
+        let name = host_name.clone();
+        move || match link.as_ref().map(crate::remote::Link::state) {
+            Some(crate::remote::LinkState::Down { retry_in, .. }) => {
+                format!("{name} \u{b7} retry in {}s", retry_in.as_secs())
+            }
+            Some(crate::remote::LinkState::Connecting(_)) => format!("{name} \u{b7} connecting"),
+            Some(crate::remote::LinkState::Failed(_)) => format!("{name} \u{b7} failed"),
+            _ => name.clone(),
+        }
+    };
+    let reconnect = {
+        let link = link.clone();
+        move |event: &mut EventCx<'_, events::PointerDown>| {
+            event.stop_propagation();
+            let Some(link) = link.as_ref() else {
+                return;
+            };
+            if link.is_up() {
+                return;
+            }
+            let (hosts, name) = (crate::remote::hosts::try_use_hosts(), link.name().clone());
+            let announcer =
+                crate::session::use_session().map(|session| session.announcer().clone());
+            if let Some(hosts) = hosts {
+                zdt_view::detached(async move {
+                    let _ = hosts.connect(&name, announcer).await;
+                });
+            }
+        }
+    };
+
     view! {
         row(class = "chrome", on:pointer_down = window.move_drag_handler()) {
             control(
@@ -89,6 +138,18 @@ pub fn Chrome() -> impl IntoView {
             ) {
                 Icon(icon = icons::GIT_COMMIT, class = "icon--xs")
                 label(class = "nowrap") {"commit"}
+            }
+
+            control(
+                class = "chrome__host",
+                tabindex = Focus::Programmatic,
+                a11y:label = "Connection",
+                style:display = host_shown,
+                attr:data-state = host_state,
+                on:pointer_down = reconnect
+            ) {
+                Icon(icon = icons::GLOBE, class = "icon--sm")
+                label(class = "nowrap") {{host_label}}
             }
 
             // A control, because it does something: the branch is the one part of the header that

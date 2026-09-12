@@ -12,7 +12,7 @@ impl GitUi {
     /// Whether the project is in a repository at all.
     #[must_use]
     pub fn is_repository(&self) -> bool {
-        self.inner.repo.borrow().is_some()
+        self.inner.repository
     }
 
     /// Whether the modal is up. Tracked.

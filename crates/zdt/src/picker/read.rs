@@ -5,6 +5,12 @@ use super::*;
 impl Picker {
     // ---- What the interface reads ------------------------------------------------------------
 
+    /// The machine the project's files are on.
+    #[must_use]
+    pub fn machine(&self) -> zdt_host::Machine {
+        self.inner.workspace.machine().clone()
+    }
+
     /// Which picker is open. Tracked.
     #[must_use]
     pub fn source(&self) -> Option<Source> {

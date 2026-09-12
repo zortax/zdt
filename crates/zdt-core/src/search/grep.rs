@@ -17,7 +17,7 @@ use grep_searcher::{BinaryDetection, SearcherBuilder, Sink, SinkMatch};
 use crate::search::files::Walk;
 
 /// One line that matched.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Hit {
     /// Which file, relative to the project root.
     pub path: String,
@@ -32,7 +32,8 @@ pub struct Hit {
 }
 
 /// What a search should look for and where.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Query {
     /// What to look for.
     pub pattern: String,

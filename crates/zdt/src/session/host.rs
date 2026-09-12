@@ -16,6 +16,7 @@ use zgui::reactive::{LocalStorage, Owner, RwSignal};
 
 use crate::app::RootProps;
 use crate::app::global::Global;
+use crate::remote::Hosts;
 use crate::session::client::{Client, ClientId};
 use crate::session::{Session, SessionId, SessionKey};
 
@@ -34,6 +35,18 @@ pub enum Revealed {
     Shown,
     /// There was no such session, and there is now.
     Opened,
+    /// The directory is on another machine, and the connection is being made. The session
+    /// appears when it is.
+    Connecting,
+}
+
+/// Where a revealed session is shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Where {
+    /// In whichever window there is.
+    Here,
+    /// In a window of its own, unless one already holds it.
+    NewWindow,
 }
 
 /// One session in the registry, as something outside it can read.
@@ -59,8 +72,14 @@ pub struct SessionHost {
 
 struct Inner {
     global: Global,
+    /// The connections to other machines.
+    hosts: Hosts,
     /// The application's own scope. Every session hangs off a child of it.
     owner: Owner,
+    /// The directories on other machines being connected to right now.
+    opening: RefCell<rustc_hash::FxHashSet<SessionKey>>,
+    /// The agent daemon on this machine, once the agent surface has made its connection.
+    local_agent: RefCell<Option<zdt_agent_client::AgentClient>>,
     sessions: RefCell<slotmap::SlotMap<SessionId, Session>>,
     /// Which session each directory is, so one directory is never two sessions.
     by_key: RefCell<FxHashMap<SessionKey, SessionId>>,
@@ -100,40 +119,193 @@ impl SessionHost {
     ///
     /// `owner` must outlive every window: see [`detached_root`], which is how to get one.
     #[must_use]
-    pub fn new(global: Global, owner: Owner) -> Self {
+    pub fn new(global: Global, owner: Owner, hosts: Hosts) -> Self {
         debug_assert!(
             owner.parent().is_none(),
             "a session host's owner must have nothing above it, or sessions die with a window",
         );
-        Self {
+        let host = Self {
             inner: Rc::new(Inner {
                 global,
+                hosts,
                 owner,
+                opening: RefCell::new(rustc_hash::FxHashSet::default()),
+                local_agent: RefCell::new(None),
                 sessions: RefCell::new(slotmap::SlotMap::with_key()),
                 by_key: RefCell::new(FxHashMap::default()),
                 clients: RefCell::new(slotmap::SlotMap::with_key()),
                 clock: zdt_view::Clock::new(),
                 revision: RwSignal::new_local(0),
             }),
+        };
+        // A connection coming back reaches every session on it.
+        let recovering = host.clone();
+        host.inner.hosts.on_recovered(move |link| {
+            for id in link.sessions() {
+                if let Some(session) = recovering.session(id) {
+                    session.reconnect();
+                }
+            }
+        });
+        host
+    }
+
+    /// The connections to other machines.
+    #[must_use]
+    pub fn hosts(&self) -> &Hosts {
+        &self.inner.hosts
+    }
+
+    /// Notes the agent daemon on this machine.
+    pub fn set_local_agent(&self, client: zdt_agent_client::AgentClient) {
+        *self.inner.local_agent.borrow_mut() = Some(client);
+    }
+
+    /// The agent daemon `session`'s threads live on: the one on its machine.
+    #[must_use]
+    pub fn agent_for(&self, session: &Session) -> Option<zdt_agent_client::AgentClient> {
+        match session.link() {
+            Some(link) => Some(link.agent()),
+            None => self.inner.local_agent.borrow().clone(),
         }
     }
 
-    /// The session for `key`, made if there is none.
+    /// The session for `key`, a directory on this machine, made if there is none.
+    ///
+    /// A directory on another machine is reached through [`Self::reveal`], because reaching it
+    /// takes a connection and cannot answer at once.
     pub fn open(&self, key: SessionKey) -> SessionId {
-        if let Some(id) = self.inner.by_key.borrow().get(&key) {
-            return *id;
+        if let Some(id) = self.find(&key) {
+            return id;
+        }
+        // What the directory is, worked out here: the key is canonical and a directory already,
+        // so the only thing left to fail is a repository that will not open.
+        let resolved = zdt_host::ops::resolve::resolve(key.path())
+            .unwrap_or_else(|_| fallback_resolved(key.path()));
+        self.open_resolved(
+            key,
+            zdt_host::Machine::local(),
+            None,
+            resolved,
+            crate::session::restore::Fetched::default(),
+        )
+    }
+
+    /// The session for `key` on `machine`, made if there is none.
+    ///
+    /// The key is looked for as the machine answered it, so two spellings of one directory reach
+    /// one session.
+    fn open_resolved(
+        &self,
+        key: SessionKey,
+        machine: zdt_host::Machine,
+        link: Option<crate::remote::Link>,
+        resolved: zdt_host::Resolved,
+        fetched: crate::session::restore::Fetched,
+    ) -> SessionId {
+        let key = key.resolved(resolved.root.clone());
+        if let Some(id) = self.find(&key) {
+            return id;
         }
         // A child of the application's scope, so the session outlives every window.
         let owner = self.inner.owner.child();
         let global = self.inner.global.clone();
-        let id = self
-            .inner
-            .sessions
-            .borrow_mut()
-            .insert_with_key(|id| Session::build(id, key.clone(), &global, owner.clone()));
+        let id = self.inner.sessions.borrow_mut().insert_with_key(|id| {
+            Session::build(
+                id,
+                key.clone(),
+                machine,
+                link.clone(),
+                resolved,
+                fetched,
+                &global,
+                owner.clone(),
+            )
+        });
+        if let Some(link) = link {
+            link.attach(id);
+        }
         self.inner.by_key.borrow_mut().insert(key, id);
         self.changed();
         id
+    }
+
+    /// Reaches the machine `key` is on, resolves the directory there, reads ahead what the
+    /// session's splits show, and then opens and shows it.
+    ///
+    /// A second ask for the same directory while this runs joins it. What goes wrong is
+    /// announced.
+    fn open_remote(&self, key: SessionKey, files: Vec<std::path::PathBuf>, place: Where) {
+        let Some(host_name) = key.host().cloned() else {
+            return;
+        };
+        if !self.inner.opening.borrow_mut().insert(key.clone()) {
+            if let Some(announcer) = self.speaker() {
+                announcer.say(format!("still connecting to {host_name}"));
+            }
+            return;
+        }
+        let registry = self.clone();
+        let speaker = self.speaker();
+        // Under the registry's own owner: what is made here outlives whatever asked.
+        self.inner.owner.with(|| {
+            zdt_view::detached(async move {
+                let outcome = registry.reach(&key, speaker.clone()).await;
+                registry.inner.opening.borrow_mut().remove(&key);
+                match outcome {
+                    Ok((link, resolved, fetched)) => {
+                        let resolved_key = key.resolved(resolved.root.clone());
+                        let existed = registry.find(&resolved_key).is_some();
+                        let id = registry.open_resolved(
+                            key,
+                            link.machine(),
+                            Some(link),
+                            resolved,
+                            fetched,
+                        );
+                        registry.open_files(id, &files);
+                        registry.place(id, place, existed);
+                    }
+                    Err(error) => {
+                        if let Some(announcer) = speaker {
+                            announcer.fail(host_name.to_string(), Some(error.to_string()));
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    /// Connects, resolves, and reads ahead for `key`.
+    async fn reach(
+        &self,
+        key: &SessionKey,
+        speaker: Option<crate::notify::Announcer>,
+    ) -> Result<
+        (
+            crate::remote::Link,
+            zdt_host::Resolved,
+            crate::session::restore::Fetched,
+        ),
+        zdt_host::HostError,
+    > {
+        let Some(host_name) = key.host() else {
+            return Err(zdt_host::HostError::Refused("not a machine".to_owned()));
+        };
+        let link = self.inner.hosts.connect(host_name, speaker).await?;
+        let machine = link.machine();
+        let resolved = machine.resolve(key.path()).await?;
+        let resolved_key = key.resolved(resolved.root.clone());
+        let fetched = crate::session::restore::fetch_ahead(&machine, &resolved_key).await;
+        Ok((link, resolved, fetched))
+    }
+
+    /// The announcer of whichever session a window is showing, for a message with no session
+    /// of its own yet.
+    fn speaker(&self) -> Option<crate::notify::Announcer> {
+        let client = self.any_client()?;
+        let session = self.session(client.showing_untracked()?)?;
+        Some(session.announcer().clone())
     }
 
     /// The session under `id`, when there is one.
@@ -184,21 +356,7 @@ impl SessionHost {
     /// window looks at a session at a time, because a split's editor is registered against the
     /// split and two subtrees over one workspace would each claim the same registration.
     pub fn reveal_in_new_window(&self, key: SessionKey, files: &[std::path::PathBuf]) -> Revealed {
-        let existed = self.find(&key).is_some();
-        let id = self.open(key);
-        self.open_files(id, files);
-
-        if let Some(client) = self.client_holding(id) {
-            client.show(id);
-            client.focus();
-            return Revealed::Focused;
-        }
-        self.open_client(Some(id));
-        if existed {
-            Revealed::Shown
-        } else {
-            Revealed::Opened
-        }
+        self.reveal_where(key, files, Where::NewWindow)
     }
 
     /// Opens `files` in the session under `id`.
@@ -213,32 +371,54 @@ impl SessionHost {
 
     /// Puts the session for `key` on screen, wherever it already is, and opens `files` in it.
     pub fn reveal(&self, key: SessionKey, files: &[std::path::PathBuf]) -> Revealed {
-        let existed = self.find(&key).is_some();
-        let id = self.open(key);
-        self.open_files(id, files);
+        self.reveal_where(key, files, Where::Here)
+    }
 
-        match self.client_holding(id) {
-            Some(client) => {
-                let showed = client.showing_untracked() == Some(id);
-                client.show(id);
-                client.focus();
-                if showed {
-                    Revealed::Focused
-                } else {
-                    Revealed::Shown
-                }
-            }
-            None => {
+    /// Puts the session for `key` on screen where `place` says.
+    fn reveal_where(
+        &self,
+        key: SessionKey,
+        files: &[std::path::PathBuf],
+        place: Where,
+    ) -> Revealed {
+        if let Some(id) = self.find(&key) {
+            self.open_files(id, files);
+            return self.place(id, place, true);
+        }
+        if key.is_local() {
+            let id = self.open(key);
+            self.open_files(id, files);
+            return self.place(id, place, false);
+        }
+        self.open_remote(key, files.to_vec(), place);
+        Revealed::Connecting
+    }
+
+    /// Shows the session under `id` where `place` says, and answers what that came to.
+    fn place(&self, id: SessionId, place: Where, existed: bool) -> Revealed {
+        if let Some(client) = self.client_holding(id) {
+            let showed = client.showing_untracked() == Some(id);
+            client.show(id);
+            client.focus();
+            return if showed || place == Where::NewWindow {
+                Revealed::Focused
+            } else {
+                Revealed::Shown
+            };
+        }
+        match place {
+            Where::Here => {
                 if let Some(client) = self.any_client() {
                     self.show_in(&client, id);
                     client.focus();
                 }
-                if existed {
-                    Revealed::Shown
-                } else {
-                    Revealed::Opened
-                }
             }
+            Where::NewWindow => self.open_client(Some(id)),
+        }
+        if existed {
+            Revealed::Shown
+        } else {
+            Revealed::Opened
         }
     }
 
@@ -346,6 +526,9 @@ impl SessionHost {
         }
         self.inner.by_key.borrow_mut().remove(session.key());
         self.inner.sessions.borrow_mut().remove(id);
+        if let Some(link) = session.link() {
+            link.detach(id);
+        }
         self.changed();
 
         // And disposed of a moment later. Taking a window's list apart is what unmounts the
@@ -369,6 +552,15 @@ impl SessionHost {
     /// Says the set of sessions changed.
     fn changed(&self) {
         self.inner.revision.update(|held| *held += 1);
+    }
+}
+
+/// What a directory is when nothing more can be worked out: both roots are the directory.
+fn fallback_resolved(path: &std::path::Path) -> zdt_host::Resolved {
+    zdt_host::Resolved {
+        root: path.to_path_buf(),
+        tooling_root: path.to_path_buf(),
+        ..zdt_host::Resolved::default()
     }
 }
 

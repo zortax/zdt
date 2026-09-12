@@ -47,6 +47,16 @@ pub trait Host {
     /// Walks the current project's files and hands the relative paths to `then`.
     fn files(&self, then: Rc<dyn Fn(Vec<String>)>);
 
+    /// Reads what changed between two checkpoint refs of the repository at `root`, and hands
+    /// the files to `then`. Nothing when the repository cannot answer.
+    fn checkpoint_changes(
+        &self,
+        root: &Path,
+        before: &str,
+        after: &str,
+        then: Rc<dyn Fn(Option<Vec<zdt_git::FileDiff>>)>,
+    );
+
     /// The models the picker falls back to when the session has not said its own.
     fn models(&self) -> Vec<String>;
 
@@ -106,6 +116,16 @@ impl Host for Nowhere {
     }
 
     fn files(&self, _then: Rc<dyn Fn(Vec<String>)>) {}
+
+    fn checkpoint_changes(
+        &self,
+        _root: &Path,
+        _before: &str,
+        _after: &str,
+        then: Rc<dyn Fn(Option<Vec<zdt_git::FileDiff>>)>,
+    ) {
+        then(None);
+    }
 
     fn models(&self) -> Vec<String> {
         Vec::new()

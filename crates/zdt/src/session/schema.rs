@@ -51,6 +51,8 @@ pub struct Snapshot {
     /// The directory this is the session for, canonical.
     #[serde(with = "os_path")]
     pub root: PathBuf,
+    /// Which machine the directory is on. Empty for this one.
+    pub host: String,
 
     /// Every open buffer. Its place in this list is the identity everything else uses.
     pub buffers: Vec<BufferSnapshot>,
@@ -74,6 +76,21 @@ pub struct Snapshot {
     /// Every file opened, most recent first, for the picker.
     #[serde(with = "os_paths")]
     pub recent: Vec<PathBuf>,
+}
+
+impl Snapshot {
+    /// What names the session this is.
+    #[must_use]
+    pub fn key(&self) -> crate::session::SessionKey {
+        if self.host.is_empty() {
+            crate::session::SessionKey::Local(self.root.clone())
+        } else {
+            crate::session::SessionKey::Remote {
+                host: crate::session::HostName(self.host.clone()),
+                path: self.root.clone(),
+            }
+        }
+    }
 }
 
 /// One node of the arrangement.

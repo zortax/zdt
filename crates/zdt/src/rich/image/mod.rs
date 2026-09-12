@@ -291,12 +291,27 @@ pub fn ImagePreview(
         }
     });
 
-    // The pixel size, read from the header alone. The pixels wait for the stage.
+    // The pixel size, read from the header alone. The pixels wait for the stage. A file on
+    // another machine comes across whole here, and the element decodes those bytes.
     {
         let probing = path.clone();
+        let machine = workspace.machine().clone();
         zdt_view::detached(async move {
-            if let Ok(size) = blocking(move || zgui_image::probe_file(&probing)).await {
+            if machine.is_local() {
+                if let Ok(size) = blocking(move || zgui_image::probe_file(&probing)).await {
+                    natural.set(Some((size.width, size.height)));
+                }
+                return;
+            }
+            let Ok(file) = machine.read(&probing, None).await else {
+                return;
+            };
+            let bytes = file.bytes.into_inner();
+            if let Ok(size) = zgui_image::probe(&bytes) {
                 natural.set(Some((size.width, size.height)));
+            }
+            if shown.get_untracked().is_none() {
+                shown.set(Some(zgui_image::ImageBytes::new(bytes)));
             }
         });
     }

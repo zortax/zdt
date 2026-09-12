@@ -38,7 +38,7 @@ use rustc_hash::FxHashMap;
 use zgui::reactive::prelude::*;
 use zgui::reactive::{LocalStorage, RwSignal};
 use zgui_terminal::TerminalHandle;
-use zgui_terminal::transport::Pty;
+use zgui_terminal::transport::{Channels, Pty, Transport};
 
 pub use crate::terminals::mode::TerminalMode;
 
@@ -67,6 +67,9 @@ struct Inner {
     programs: RefCell<FxHashMap<BufferId, Program>>,
     /// Which float is being shown, when one is.
     showing: RwSignal<Option<BufferId>, LocalStorage>,
+    /// How many times each terminal's program has been started again, so a view drawing it
+    /// draws the new one.
+    epochs: RwSignal<FxHashMap<BufferId, u64>, LocalStorage>,
     /// What each terminal is doing with the keys. See [`mode`].
     modes: RwSignal<FxHashMap<BufferId, TerminalMode>, LocalStorage>,
     /// Where the caret is in each terminal whose keys are read rather than typed.
@@ -140,6 +143,7 @@ impl Terminals {
                 floats: RefCell::new(FxHashMap::default()),
                 programs: RefCell::new(FxHashMap::default()),
                 showing: RwSignal::new_local(None),
+                epochs: RwSignal::new_local(FxHashMap::default()),
                 modes: RwSignal::new_local(FxHashMap::default()),
                 normals: RefCell::new(FxHashMap::default()),
                 waiting: RefCell::new(FxHashMap::default()),
@@ -164,8 +168,8 @@ impl Terminals {
     /// it over everything, and a window that also drew it would be a second view onto one program.
     /// The emulator cannot be that, because the transport is taken once.
     pub fn spawn(&self, program: &Program, listed: bool) -> Option<BufferId> {
-        let pty = match Pty::spawn(self.command(program)) {
-            Ok(pty) => pty,
+        let transport = match self.transport(program) {
+            Ok(transport) => transport,
             Err(error) => {
                 self.inner
                     .workspace
@@ -176,7 +180,7 @@ impl Terminals {
         // A size the first frame corrects. The program is told the real one as soon as anything
         // measures a cell, and until then eighty by twenty-four is what every terminal assumes.
         let started = zgui_terminal::TerminalSession::start(
-            Box::new(pty),
+            transport,
             self.config(),
             zgui_terminal::transport::TerminalSize {
                 columns: 80,
@@ -201,6 +205,57 @@ impl Terminals {
         // but what was being run and where can.
         self.inner.programs.borrow_mut().insert(id, program.clone());
         Some(id)
+    }
+
+    /// Starts every terminal again, as what it was started as.
+    ///
+    /// What a connection coming back asks for: the programs died with it. Each comes back as a
+    /// fresh shell in the buffer it had, and a float under the name it had. What was on screen
+    /// in them cannot come back.
+    pub fn restart_all(&self) {
+        let programs: Vec<(BufferId, Program)> = self
+            .inner
+            .programs
+            .borrow()
+            .iter()
+            .map(|(id, program)| (*id, program.clone()))
+            .collect();
+        for (id, program) in programs {
+            let Ok(transport) = self.transport(&program) else {
+                continue;
+            };
+            let started = zgui_terminal::TerminalSession::start(
+                transport,
+                self.config(),
+                zgui_terminal::transport::TerminalSize {
+                    columns: 80,
+                    lines: 24,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+            );
+            let Ok(running) = started else {
+                continue;
+            };
+            if let Some(handle) = self.inner.handles.borrow_mut().remove(&id) {
+                handle.shutdown();
+            }
+            self.inner.sessions.borrow_mut().insert(id, running);
+            // The view drawing it draws the program it was given: a new epoch mounts it again.
+            self.inner.epochs.update(|epochs| {
+                *epochs.entry(id).or_insert(0) += 1;
+            });
+        }
+    }
+
+    /// How many times `buffer`'s program has been started again. Tracked.
+    ///
+    /// What a view keys itself by, so a program started again is drawn again.
+    #[must_use]
+    pub fn epoch(&self, buffer: BufferId) -> u64 {
+        self.inner
+            .epochs
+            .with(|epochs| epochs.get(&buffer).copied().unwrap_or(0))
     }
 
     /// What `buffer` was started as, and which float it is, for a session to write down.
@@ -234,6 +289,87 @@ impl Terminals {
         Some(id)
     }
 
+    /// What carries bytes to `program`: a pseudo terminal here, or a channel to one on the
+    /// machine the session's files are on.
+    fn transport(&self, program: &Program) -> Result<Box<dyn Transport>, String> {
+        let machine = self.inner.workspace.machine();
+        if machine.is_local() {
+            let pty = Pty::spawn(self.command(program)).map_err(|error| error.to_string())?;
+            return Ok(Box::new(pty));
+        }
+        // The shell the configuration names for that machine, when the program is the shell.
+        let mut argv = program.argv.clone();
+        if argv.is_empty() {
+            let configured = self.inner.settings.with_untracked(|config| {
+                config
+                    .remote
+                    .hosts
+                    .get(&machine.name())
+                    .map(|host| host.shell.clone())
+                    .unwrap_or_default()
+            });
+            if !configured.is_empty() {
+                argv.push(configured);
+            }
+        }
+        let spec = zdt_host::TerminalSpec {
+            argv,
+            cwd: self.directory(program),
+            env: [
+                ("TERM".to_owned(), "xterm-256color".to_owned()),
+                ("COLORTERM".to_owned(), "truecolor".to_owned()),
+            ]
+            .into_iter()
+            .collect(),
+            columns: 80,
+            lines: 24,
+        };
+        let pipes = machine
+            .open_terminal(spec)
+            .ok_or_else(|| "the machine has no terminals".to_owned())?;
+        let (resize, sizes) = flume::unbounded::<zgui_terminal::transport::TerminalSize>();
+        let (exit, exits) = flume::bounded::<zgui_terminal::transport::ExitStatus>(1);
+        // The sizes and the exit status cross in the crate's own words on each side.
+        std::thread::Builder::new()
+            .name("zdt-terminal-bridge".to_owned())
+            .spawn(move || {
+                while let Ok(size) = sizes.recv() {
+                    let _ = pipes.resize.send(zdt_host::request::Resize {
+                        columns: size.columns,
+                        lines: size.lines,
+                        cell_width: size.cell_width,
+                        cell_height: size.cell_height,
+                    });
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        let exits_from = pipes.exit;
+        std::thread::Builder::new()
+            .name("zdt-terminal-exit".to_owned())
+            .spawn(move || {
+                if let Ok(ended) = exits_from.recv() {
+                    let _ = exit.send(zgui_terminal::transport::ExitStatus {
+                        code: ended.code,
+                        signal: ended.signal,
+                    });
+                }
+            })
+            .map_err(|error| error.to_string())?;
+        Ok(Box::new(
+            Channels::new(pipes.input, pipes.output)
+                .with_resize(resize)
+                .with_exit(exits),
+        ))
+    }
+
+    /// Where `program` starts: what it says, or the project root.
+    fn directory(&self, program: &Program) -> PathBuf {
+        program
+            .directory
+            .clone()
+            .unwrap_or_else(|| self.inner.workspace.project().root().to_path_buf())
+    }
+
     /// How a terminal is drawn, as the settings say.
     fn config(&self) -> zgui_terminal::TerminalConfig {
         crate::terminals::view::emulator::terminal_config(Some(&self.inner.settings))
@@ -254,11 +390,7 @@ impl Terminals {
         // it has to be one that is installed at the far end of a connection too.
         command.env("TERM", "xterm-256color");
         command.env("COLORTERM", "truecolor");
-        let directory = program
-            .directory
-            .clone()
-            .unwrap_or_else(|| self.inner.workspace.project().root().to_path_buf());
-        command.cwd(directory);
+        command.cwd(self.directory(program));
         command
     }
 

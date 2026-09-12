@@ -84,9 +84,14 @@ struct Panel {
 impl Panel {
     fn open(temp: &Temp) -> Self {
         let window = Window::open();
-        let git = window
-            .scope
-            .with(|| GitUi::new(temp.root(), Rc::new(Nowhere)));
+        let git = window.scope.with(|| {
+            GitUi::new(
+                temp.root(),
+                true,
+                zdt_host::Machine::local(),
+                Rc::new(Nowhere),
+            )
+        });
         let panel = Self { window, git };
         panel.git.refresh();
         panel.settle();
@@ -130,9 +135,14 @@ fn a_project_that_is_not_in_one_says_so_rather_than_failing() {
     std::fs::create_dir_all(&directory).expect("a directory");
 
     let window = Window::open();
-    let git = window
-        .scope
-        .with(|| GitUi::new(&directory, Rc::new(Nowhere)));
+    let git = window.scope.with(|| {
+        GitUi::new(
+            &directory,
+            false,
+            zdt_host::Machine::local(),
+            Rc::new(Nowhere),
+        )
+    });
     // A temporary directory can itself be inside somebody's repository. This asserts only that
     // asking is safe.
     let _ = git.is_repository();

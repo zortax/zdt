@@ -8,32 +8,40 @@ impl GitUi {
     /// All of it on one worker, because all three questions want the same repository and opening
     /// it three times would be three times the work for one answer.
     pub fn refresh(&self) {
-        let Some(repo) = self.inner.repo.borrow().clone() else {
+        if !self.inner.repository {
             return;
-        };
+        }
         let generation = self.inner.generation.get() + 1;
         self.inner.generation.set(generation);
         self.inner.working.set(true);
 
         let git = self.clone();
         zdt_view::detached(async move {
-            let read = zgui::task::blocking(move || {
-                let entries = zdt_git::status::status(&repo).unwrap_or_default();
-                let commits = zdt_git::log::log(&repo, None, PAGE).unwrap_or_default();
-                let rows = zdt_git::graph::lay_out(&commits);
-                let branches = zdt_git::branches(&repo).unwrap_or_default();
-                let head = zdt_git::head(&repo)
-                    .map(|head| head.label())
-                    .unwrap_or_default();
-                (entries, commits, rows, branches, head)
-            })
-            .await;
+            let asked = git
+                .inner
+                .machine
+                .git(GitRequest::Overview {
+                    root: git.inner.root.clone(),
+                    page: PAGE,
+                })
+                .await;
+            let (entries, commits, branches, head) = match asked {
+                Ok(GitResponse::Overview {
+                    entries,
+                    commits,
+                    branches,
+                    head,
+                }) => (entries, commits, branches, head),
+                _ => (Vec::new(), Vec::new(), Vec::new(), None),
+            };
+            // Laid out here, on the interface thread: a page of commits is cheap to place.
+            let rows = zdt_git::graph::lay_out(&commits);
+            let head = head.map(|head| head.label()).unwrap_or_default();
 
             // An answer for a question nobody is asking any more.
             if git.inner.generation.get() != generation {
                 return;
             }
-            let (entries, commits, rows, branches, head) = read;
             git.inner.entries.set(entries);
             git.inner.commits.set(commits);
             git.inner.rows.set(rows);
@@ -75,9 +83,9 @@ impl GitUi {
     /// It is not debounced. A diff is one file, and the wait somebody would notice is the one
     /// where walking a list leaves the panel beside it blank.
     pub fn load_diff(&self) {
-        let Some(repo) = self.inner.repo.borrow().clone() else {
+        if !self.inner.repository {
             return;
-        };
+        }
         let generation = self.inner.diff_generation.get() + 1;
         self.inner.diff_generation.set(generation);
         self.inner.at_diff.set(0);
@@ -87,19 +95,43 @@ impl GitUi {
         let split = self.inner.side_by_side.get_untracked();
         let git = self.clone();
         zdt_view::detached(async move {
-            let read = zgui::task::blocking(move || {
-                let files = match &what {
-                    Selected::File { path, staged } => {
-                        let found = if *staged {
-                            zdt_git::diff::staged(&repo, path)
-                        } else {
-                            zdt_git::diff::worktree(&repo, path)
-                        };
-                        vec![found.unwrap_or_else(|_| FileDiff::empty(path.clone()))]
+            let root = git.inner.root.clone();
+            let files = match &what {
+                Selected::File { path, staged } => {
+                    let request = if *staged {
+                        GitRequest::DiffStaged {
+                            root,
+                            path: path.clone(),
+                        }
+                    } else {
+                        GitRequest::DiffWorktree {
+                            root,
+                            path: path.clone(),
+                        }
+                    };
+                    let found = match git.inner.machine.git(request).await {
+                        Ok(GitResponse::Diff(found)) => found,
+                        _ => FileDiff::empty(path.clone()),
+                    };
+                    vec![found]
+                }
+                Selected::Commit(id) => {
+                    match git
+                        .inner
+                        .machine
+                        .git(GitRequest::DiffCommit {
+                            root,
+                            revision: id.clone(),
+                        })
+                        .await
+                    {
+                        Ok(GitResponse::Diffs(found)) => found,
+                        _ => Vec::new(),
                     }
-                    Selected::Commit(id) => zdt_git::diff::commit(&repo, id).unwrap_or_default(),
-                    Selected::Nothing => Vec::new(),
-                };
+                }
+                Selected::Nothing => Vec::new(),
+            };
+            let read = zgui::task::blocking(move || {
                 // Coloured and assembled here, on the worker: a parse is too slow for the
                 // interface thread, and the cache makes asking again about an unchanged file
                 // free.
@@ -120,21 +152,13 @@ impl GitUi {
         });
     }
 
-    /// Watches `.git` so that a commit made in a terminal shows up here.
+    /// Says the repository itself moved: a commit, a stage, a checkout.
     ///
-    /// The directory, and not the files. Git replaces `HEAD` and the index instead of writing
-    /// into them, so a watch on the file itself would follow the one that was renamed away. The
-    /// configuration watcher watches its directory for the same reason.
-    pub(super) fn watch(&self) {
-        if self.inner.watcher.borrow().is_some() {
-            return;
+    /// What the session's watch on `.git` reports. Read again once the panel has been opened at
+    /// all: a panel that was never opened reads when it is.
+    pub fn repository_moved(&self) {
+        if self.inner.opened.get() {
+            self.refresh();
         }
-        let Some(repo) = self.inner.repo.borrow().clone() else {
-            return;
-        };
-        let git = self.clone();
-        let directory = repo.dot_git().to_path_buf();
-        let watcher = zdt_view::watch(&directory, move || git.refresh());
-        *self.inner.watcher.borrow_mut() = watcher;
     }
 }

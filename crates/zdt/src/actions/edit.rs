@@ -77,22 +77,42 @@ pub fn apply(
     edit: lsp_types::WorkspaceEdit,
     encoding: zdt_lsp::Encoding,
 ) {
-    let mut applied = Applied::default();
-
     // The resource operations first, in the order the server gave them: a rename that moves a file
-    // and then edits it has to move it before the edit names the new path.
-    if let Some(DocumentChanges::Operations(operations)) = edit.document_changes.as_ref() {
-        for operation in operations {
-            if let DocumentChangeOperation::Op(op) = operation {
-                if resource(op) {
-                    applied.operations += 1;
-                } else {
-                    applied.refused += 1;
-                }
+    // and then edits it has to move it before the edit names the new path. They run on the
+    // machine, so the edits wait for them.
+    let operations: Vec<ResourceOp> = match edit.document_changes.as_ref() {
+        Some(DocumentChanges::Operations(operations)) => operations
+            .iter()
+            .filter_map(|operation| match operation {
+                DocumentChangeOperation::Op(op) => Some(op.clone()),
+                DocumentChangeOperation::Edit(_) => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (workspace, notify) = (workspace.clone(), notify.cloned());
+    zdt_view::detached(async move {
+        let mut applied = Applied::default();
+        let machine = workspace.machine().clone();
+        for op in &operations {
+            if resource(&machine, op).await {
+                applied.operations += 1;
+            } else {
+                applied.refused += 1;
             }
         }
-    }
+        apply_edits(&workspace, notify.as_ref(), edit, encoding, applied);
+    });
+}
 
+/// Applies the text edits of `edit`, the resource operations having run.
+fn apply_edits(
+    workspace: &Workspace,
+    notify: Option<&crate::notify::Notify>,
+    edit: lsp_types::WorkspaceEdit,
+    encoding: zdt_lsp::Encoding,
+    mut applied: Applied,
+) {
     for (path, edits, version) in grouped(edit) {
         if edits.is_empty() {
             continue;
@@ -243,10 +263,10 @@ fn write(handle: &zgui_editor::EditorHandle, edits: &[TextEdit], encoding: zdt_l
 
 /// Creates, renames or removes a file, as a server asked.
 ///
-/// Answers whether it worked. The operations belong to [`zdt_core::paths`], which is what the
-/// file tree uses too. So a rename from a language server and a rename from `r` in the tree do
-/// exactly the same thing.
-fn resource(op: &ResourceOp) -> bool {
+/// Answers whether it worked. The operations are the machine's, which is what the file tree uses
+/// too. So a rename from a language server and a rename from `r` in the tree do exactly the same
+/// thing.
+async fn resource(machine: &zdt_host::Machine, op: &ResourceOp) -> bool {
     match op {
         ResourceOp::Create(create) => {
             let Some(path) = zdt_lsp::convert::path_of(&create.uri) else {
@@ -257,12 +277,12 @@ fn resource(op: &ResourceOp) -> bool {
                 .as_ref()
                 .and_then(|options| options.overwrite)
                 .unwrap_or(false);
-            if path.exists() && !overwrite {
+            if !overwrite && matches!(machine.stat(&path).await, Ok(Some(_))) {
                 // `ignore_if_exists` and a plain refusal come to the same thing here: the file is
                 // there and the server did not ask to replace it.
                 return true;
             }
-            zdt_core::paths::create(&path, false).is_ok()
+            machine.create(&path, false).await.is_ok()
         }
         ResourceOp::Rename(rename) => {
             let (Some(from), Some(to)) = (
@@ -271,13 +291,13 @@ fn resource(op: &ResourceOp) -> bool {
             ) else {
                 return false;
             };
-            zdt_core::paths::rename(&from, &to).is_ok()
+            machine.rename(&from, &to).await.is_ok()
         }
         ResourceOp::Delete(delete) => {
             let Some(path) = zdt_lsp::convert::path_of(&delete.uri) else {
                 return false;
             };
-            zdt_core::paths::remove(&path).is_ok()
+            machine.remove(&path).await.is_ok()
         }
     }
 }

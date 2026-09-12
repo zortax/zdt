@@ -365,6 +365,7 @@ mod tests {
                 &mut stream,
                 &Response::Attached {
                     dir,
+                    key: String::new(),
                     created: true,
                     focused: false,
                 },
@@ -377,6 +378,7 @@ mod tests {
             stream,
             &Request::Attach {
                 dir: PathBuf::from("/home/someone/work"),
+                key: String::new(),
                 files: Vec::new(),
                 new_window: false,
             },

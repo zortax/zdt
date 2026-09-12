@@ -17,6 +17,7 @@ use std::path::Path;
 
 /// What happened to a run of lines.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Change {
     /// They are new.
     Added,
@@ -28,6 +29,7 @@ pub enum Change {
 
 /// One run of lines that changed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Hunk {
     /// The first line it covers, counting from zero the way an editor does.
     pub line: usize,

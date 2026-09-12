@@ -82,6 +82,11 @@ pub fn capture(session: &Session, views: &Views, generation: u64) -> Snapshot {
         generation,
         written_at_ms: zdt_core::state::now_ms(),
         root: session.project().root().to_path_buf(),
+        host: session
+            .key()
+            .host()
+            .map(|host| host.0.clone())
+            .unwrap_or_default(),
         order: order
             .iter()
             .filter_map(|id| index_of.get(id).copied())
@@ -267,25 +272,37 @@ fn describe_vim(session: &Session, buffers: &FxHashMap<BufferId, u32>) -> VimSna
     }
 }
 
-/// What a file on disk looks like right now.
+/// What a file on its machine looks like right now.
 ///
-/// Blocking. Called on a worker.
+/// Blocking. Called on a worker. A file that is not there is a stamp that says so.
 #[must_use]
-pub fn stamp(path: &Path) -> DiskStamp {
-    let Ok(bytes) = std::fs::read(path) else {
+pub fn stamp(machine: &zdt_host::Machine, path: &Path) -> DiskStamp {
+    match machine.call_blocking(zdt_host::Request::Stamp {
+        path: path.to_path_buf(),
+    }) {
+        Ok(zdt_host::Response::Stamp(stamp)) => stamp_from(stamp),
+        _ => DiskStamp::default(),
+    }
+}
+
+/// The same, from bytes already read.
+///
+/// Of the raw bytes, and never of the decoded text: what is being asked is whether the file
+/// changed, and a hash that is stable across releases is the only one worth writing.
+#[must_use]
+pub fn stamp_of(bytes: &[u8], mtime_ms: u64) -> DiskStamp {
+    stamp_from(zdt_host::ops::files::stamp_of(bytes, mtime_ms))
+}
+
+/// A machine's stamp, in the session's words.
+fn stamp_from(stamp: zdt_host::Stamp) -> DiskStamp {
+    if !stamp.exists {
         return DiskStamp::default();
-    };
-    let mtime_ms = std::fs::metadata(path)
-        .and_then(|data| data.modified())
-        .ok()
-        .and_then(|when| when.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |since| since.as_millis() as i64);
+    }
     DiskStamp {
         exists: true,
-        len: bytes.len() as u64,
-        mtime_ms,
-        // Of the raw bytes, and never of the decoded text: what is being asked is whether the
-        // file changed, and a hash that is stable across releases is the only one worth writing.
-        hash: zdt_core::state::stable_hash(&bytes),
+        len: stamp.len,
+        mtime_ms: stamp.mtime_ms as i64,
+        hash: stamp.hash,
     }
 }

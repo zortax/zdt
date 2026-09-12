@@ -50,6 +50,10 @@ pub enum Request {
     Attach {
         /// Which directory.
         dir: PathBuf,
+        /// The session's key as written, `name:/path` for a directory on another machine.
+        /// Empty means `dir` on this one.
+        #[serde(default)]
+        key: String,
         /// What to open in it.
         #[serde(default)]
         files: Vec<PathBuf>,
@@ -63,6 +67,9 @@ pub enum Request {
     Kill {
         /// Which directory.
         dir: PathBuf,
+        /// The session's key as written. Empty means `dir` on this machine.
+        #[serde(default)]
+        key: String,
     },
     /// Whether anybody is there.
     Ping,
@@ -83,6 +90,9 @@ pub enum Response {
     Attached {
         /// Which directory.
         dir: PathBuf,
+        /// The session's key as written.
+        #[serde(default)]
+        key: String,
         /// Whether the session had to be made.
         created: bool,
         /// Whether it was already the one on screen.
@@ -116,6 +126,8 @@ pub enum Response {
 pub struct SessionInfo {
     /// Which directory it is for.
     pub dir: PathBuf,
+    /// The session's key as written, `name:/path` for a directory on another machine.
+    pub key: String,
     /// What it is called.
     pub name: String,
     /// How many buffers are open in it.
@@ -157,6 +169,7 @@ mod tests {
     fn a_request_round_trips() {
         let request = Request::Attach {
             dir: PathBuf::from("/home/someone/work"),
+            key: String::new(),
             files: vec![PathBuf::from("/home/someone/work/a.rs")],
             new_window: true,
         };
@@ -196,6 +209,7 @@ mod tests {
         let response = Response::Sessions {
             sessions: vec![SessionInfo {
                 dir: PathBuf::from("/x"),
+                key: "/x".to_owned(),
                 name: "x".to_owned(),
                 buffers: 3,
                 attached: true,

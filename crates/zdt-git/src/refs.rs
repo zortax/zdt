@@ -4,6 +4,7 @@ use crate::repo::{Error, Repo};
 
 /// One branch.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Branch {
     /// What it is called, without the `refs/heads/` in front.
     pub name: String,
@@ -19,6 +20,7 @@ pub struct Branch {
 
 /// Where `HEAD` is.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum Head {
     /// On a branch, by name.
     Branch(String),

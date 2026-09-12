@@ -52,6 +52,8 @@ struct Inner {
     /// Held rather than looked up, because `is_focused` is asked from timers and from tasks, and a
     /// context asked for there is a context that answers nothing.
     focus: crate::focus::Focusing,
+    /// The machine the tree's files are on.
+    machine: zdt_host::Machine,
     tree: RefCell<Tree>,
     /// The rows, as the list draws them.
     rows: RwSignal<Vec<Row>, LocalStorage>,
@@ -96,11 +98,19 @@ struct Inner {
 impl Explorer {
     /// A tree over `root`, closed.
     #[must_use]
-    pub fn new(root: impl Into<PathBuf>, filter: Filter, focus: crate::focus::Focusing) -> Self {
+    pub fn new(
+        root: impl Into<PathBuf>,
+        filter: Filter,
+        focus: crate::focus::Focusing,
+        machine: zdt_host::Machine,
+    ) -> Self {
+        let root = root.into();
+        let reader = machine.tree_reader(&root);
         Self {
             inner: Rc::new(Inner {
                 focus,
-                tree: RefCell::new(Tree::new(root, filter)),
+                machine,
+                tree: RefCell::new(Tree::new(root, filter, reader)),
                 rows: RwSignal::new_local(Vec::new()),
                 at: RwSignal::new_local(0),
                 open: RwSignal::new_local(false),
@@ -114,6 +124,12 @@ impl Explorer {
                 pending: RefCell::new(VecDeque::new()),
             }),
         }
+    }
+
+    /// The machine the tree's files are on.
+    #[must_use]
+    pub fn machine(&self) -> &zdt_host::Machine {
+        &self.inner.machine
     }
 
     /// How wide the panel is drawn.
@@ -650,7 +666,10 @@ impl Explorer {
         self.inner.busy.set(true);
         let root = self.root();
         let filter = self.filter();
-        let taken = std::mem::replace(&mut *self.inner.tree.borrow_mut(), Tree::new(root, filter));
+        let taken = std::mem::replace(
+            &mut *self.inner.tree.borrow_mut(),
+            Tree::placeholder(root, filter),
+        );
 
         let explorer = self.clone();
         // Detached: a key pressed in the tree can be what closes the tree, and a read cancelled

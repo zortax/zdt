@@ -4,7 +4,23 @@ use crate::explorer::Explorer;
 use crate::explorer::field::{About, At, Field};
 use crate::settings::Settings;
 use crate::workspace::Workspace;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+
+use zdt_host::{HostError, Machine};
+
+/// One change to the files, carried out on the machine they are on.
+type Work = Box<dyn FnOnce(Machine) -> Pin<Box<dyn Future<Output = Result<(), HostError>>>>>;
+
+/// Boxes an async change over the machine, which is what every plan hands back.
+fn work<F, Fut>(change: F) -> Work
+where
+    F: FnOnce(Machine) -> Fut + 'static,
+    Fut: Future<Output = Result<(), HostError>> + 'static,
+{
+    Box::new(move |machine| Box::pin(change(machine)))
+}
 
 /// Where a field opens: where the pointer opened the menu, or on the caret row.
 fn opening_at(explorer: &Explorer) -> At {
@@ -46,8 +62,9 @@ pub(super) fn create(workspace: &Workspace, explorer: &Explorer, directory: bool
         let directory = directory || name.ends_with('/');
         let made = path.clone();
         (
-            Box::new(move || zdt_core::paths::create(&path, directory).map(|_| ()))
-                as Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+            work(move |machine: Machine| async move {
+                machine.create(&path, directory).await.map(|_| ())
+            }),
             Some(made),
         )
     });
@@ -75,8 +92,7 @@ pub(super) fn rename(workspace: &Workspace, explorer: &Explorer) {
             let to = parent.join(name);
             let landed = to.clone();
             (
-                Box::new(move || zdt_core::paths::rename(&from, &to))
-                    as Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+                work(move |machine: Machine| async move { machine.rename(&from, &to).await }),
                 Some(landed),
             )
         },
@@ -107,12 +123,12 @@ pub(super) fn move_to(workspace: &Workspace, explorer: &Explorer) {
             let to = root.join(wanted.trim_start_matches('/'));
             let landed = to.clone();
             (
-                Box::new(move || {
+                work(move |machine: Machine| async move {
                     if let Some(parent) = to.parent() {
-                        std::fs::create_dir_all(parent)?;
+                        machine.make_dirs(parent).await?;
                     }
-                    zdt_core::paths::rename(&from, &to)
-                }) as Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+                    machine.rename(&from, &to).await
+                }),
                 Some(landed),
             )
         },
@@ -135,14 +151,10 @@ pub(super) fn delete(workspace: &Workspace, explorer: &Explorer) {
         move |answer| {
             let path = path.clone();
             if !answer.eq_ignore_ascii_case("y") && !answer.eq_ignore_ascii_case("yes") {
-                return (
-                    Box::new(|| Ok(())) as Box<dyn FnOnce() -> std::io::Result<()> + Send>,
-                    None,
-                );
+                return (work(|_: Machine| async { Ok(()) }), None);
             }
             (
-                Box::new(move || zdt_core::paths::remove(&path))
-                    as Box<dyn FnOnce() -> std::io::Result<()> + Send>,
+                work(move |machine: Machine| async move { machine.remove(&path).await }),
                 None,
             )
         },
@@ -163,18 +175,19 @@ pub fn move_all(workspace: &Workspace, explorer: &Explorer, from: Vec<PathBuf>, 
     let (into, explorer, workspace) = (into.to_path_buf(), explorer.clone(), workspace.clone());
 
     zdt_view::detached(async move {
-        let done = zgui::task::blocking(move || {
+        let machine = explorer.machine().clone();
+        let done = async {
             let mut landed = Vec::new();
             for path in from {
                 let Some(name) = path.file_name() else {
                     continue;
                 };
-                let to = zdt_core::paths::free_name(&into.join(name));
-                zdt_core::paths::rename(&path, &to)?;
+                let to = machine.free_name(&into.join(name)).await?;
+                machine.rename(&path, &to).await?;
                 landed.push(to);
             }
-            Ok::<_, std::io::Error>(landed)
-        })
+            Ok::<_, HostError>(landed)
+        }
         .await;
         match done {
             Ok(landed) => {
@@ -219,14 +232,15 @@ pub(super) fn paste(workspace: &Workspace, explorer: &Explorer) {
     let explorer = explorer.clone();
     let workspace = workspace.clone();
     zdt_view::detached(async move {
-        let done = zgui::task::blocking(move || {
-            let to = zdt_core::paths::free_name(&target);
+        let machine = explorer.machine().clone();
+        let done = async {
+            let to = machine.free_name(&target).await?;
             if cut {
-                zdt_core::paths::rename(&from, &to).map(|()| to)
+                machine.rename(&from, &to).await.map(|()| to)
             } else {
-                zdt_core::paths::copy(&from, &to).map(|()| to)
+                machine.copy(&from, &to).await.map(|()| to)
             }
-        })
+        }
         .await;
         match done {
             Ok(landed) => {
@@ -246,10 +260,10 @@ pub(super) fn paste(workspace: &Workspace, explorer: &Explorer) {
     });
 }
 
-/// The shape every tree question has: ask, do the work on a worker, refresh, report.
+/// The shape every tree question has: ask, do the work on the machine, refresh, report.
 ///
 /// `plan` turns the answer into the work and, when there is one, the path the caret should land
-/// on afterwards. It runs on the interface thread; only what it returns crosses to the worker.
+/// on afterwards.
 pub(super) fn ask<F>(
     workspace: &Workspace,
     explorer: &Explorer,
@@ -257,12 +271,7 @@ pub(super) fn ask<F>(
     start: String,
     plan: F,
 ) where
-    F: Fn(
-            &str,
-        ) -> (
-            Box<dyn FnOnce() -> std::io::Result<()> + Send>,
-            Option<PathBuf>,
-        ) + 'static,
+    F: Fn(&str) -> (Work, Option<PathBuf>) + 'static,
 {
     let Some(field) = zgui::reactive::use_local_context::<Field>() else {
         return;
@@ -277,7 +286,7 @@ pub(super) fn ask<F>(
         // Detached, because submitting the field is what closed it: a task belonging to the field
         // would be cancelled before the file was ever made.
         zdt_view::detached(async move {
-            match zgui::task::blocking(work).await {
+            match work(explorer.machine().clone()).await {
                 Ok(()) => {
                     explorer.refresh();
                     touched();

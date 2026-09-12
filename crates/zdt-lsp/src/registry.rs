@@ -80,43 +80,7 @@ fn as_json(value: Option<&toml::Value>) -> Option<serde_json::Value> {
     }
 }
 
-/// Where a server for `path` should be rooted.
-///
-/// The outermost directory at or under `project_root` that holds one of `markers`; the project
-/// root itself when none of them is found, because a server rooted somewhere is more use than no
-/// server at all.
-///
-/// Answers nothing only when `path` is outside the project, which is a file opened from elsewhere
-/// and not something a project's server should be told about.
-#[must_use]
-pub fn root_for(path: &Path, project_root: &Path, markers: &[String]) -> Option<PathBuf> {
-    let directory = if path.is_dir() {
-        path.to_path_buf()
-    } else {
-        path.parent()?.to_path_buf()
-    };
-    if !directory.starts_with(project_root) {
-        return None;
-    }
-    if markers.is_empty() {
-        return Some(project_root.to_path_buf());
-    }
-
-    // Climbing from the file to the project root and keeping the *last* match is what makes the
-    // answer the outermost marker.
-    let mut outermost = None;
-    let mut at = Some(directory.as_path());
-    while let Some(here) = at {
-        if markers.iter().any(|marker| here.join(marker).exists()) {
-            outermost = Some(here.to_path_buf());
-        }
-        if here == project_root {
-            break;
-        }
-        at = here.parent();
-    }
-    Some(outermost.unwrap_or_else(|| project_root.to_path_buf()))
-}
+pub use zdt_core::project::root_for;
 
 #[cfg(test)]
 mod tests {

@@ -61,6 +61,7 @@ pub(crate) fn Preview(
             };
 
             let owner = owner.clone();
+            let machine = picker.machine();
             *waiting.borrow_mut() = Some(timers.set_timeout(PREVIEW_DEBOUNCE, move || {
                 let Some(handle) = handle.get_untracked() else {
                     return;
@@ -73,7 +74,7 @@ pub(crate) fn Preview(
 
                 let reading = preview.path.clone();
                 let read = async move {
-                    let text = zgui::task::blocking(move || head_of(&reading)).await;
+                    let text = head_of(&machine, &reading).await;
                     handle.set_text(&text.unwrap_or_default());
                     showing.set(Some(preview.path.clone()));
                     empty.set(false);
@@ -128,18 +129,14 @@ fn preview_config() -> zgui_editor::EditorConfig {
 
 /// The head of a file, as text.
 ///
-/// Blocking. Bytes that are not text are replaced. A preview that declines to show a file is less
-/// use than one that shows it imperfectly.
-fn head_of(path: &std::path::Path) -> Option<String> {
-    use std::io::Read;
-
-    let file = std::fs::File::open(path).ok()?;
-    let mut head = Vec::new();
-    file.take(PREVIEW_HEAD).read_to_end(&mut head).ok()?;
+/// Bytes that are not text are replaced. A preview that declines to show a file is less use than
+/// one that shows it imperfectly.
+async fn head_of(machine: &zdt_host::Machine, path: &std::path::Path) -> Option<String> {
+    let head = machine.read(path, Some(PREVIEW_HEAD)).await.ok()?;
     // A file that is not text at all previews as nothing. A screen of replacement characters
     // helps nobody.
-    if head.contains(&0) {
+    if head.bytes.contains(&0) {
         return None;
     }
-    Some(String::from_utf8_lossy(&head).into_owned())
+    Some(String::from_utf8_lossy(&head.bytes).into_owned())
 }

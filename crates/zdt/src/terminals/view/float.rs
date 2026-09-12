@@ -54,6 +54,8 @@ pub fn FloatingTerminal() -> impl IntoView {
 }
 
 /// The float's own box, which is what the exit animation runs on.
+// The list macro takes a closure by construction, so the one it is handed here is not redundant.
+#[allow(clippy::redundant_closure)]
 #[component]
 pub(crate) fn Float(
     /// Which terminal is in it.
@@ -62,13 +64,17 @@ pub(crate) fn Float(
     surface: NodeRef,
 ) -> impl IntoView {
     let leaving = use_presence();
+    let terminals = crate::terminals::use_terminals();
+    let epochs = move || vec![terminals.epoch(buffer)];
     view! {
         box(
             class = "termfloat",
             node_ref = surface,
             attr:data-state = move || zdt_view::leaving_state(leaving)
         ) {
-            Emulator(buffer = buffer)
+            for _epoch in move || epochs(), key = |epoch: &u64| *epoch {
+                Emulator(buffer = buffer)
+            }
         }
     }
 }

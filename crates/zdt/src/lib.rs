@@ -34,6 +34,7 @@ pub mod notify;
 pub mod picker;
 pub mod prompt;
 pub mod reload;
+pub mod remote;
 pub mod rename;
 pub mod rich;
 pub mod session;

@@ -74,6 +74,8 @@ const UNSAVED_BYTES: usize = 32 << 20;
 /// it crosses to a worker whole.
 struct Owed {
     directory: PathBuf,
+    /// The machine the files are on, for the stamps.
+    machine: zdt_host::Machine,
     snapshot: Snapshot,
     /// The buffers whose blob is being rewritten, by their place in the snapshot.
     blobs: Vec<(usize, BufferContent)>,
@@ -242,8 +244,7 @@ impl Writer {
     /// manifest are all in memory here.
     fn owed(self: &Rc<Self>, with_text: bool) -> Option<Owed> {
         let state = self.session.state()?;
-        let root = self.session.project().root().to_path_buf();
-        let directory = store::directory_for(&state, &root);
+        let directory = store::directory_for(&state, self.session.key());
 
         self.generation.set(self.generation.get() + 1);
         // Read and let go before anything else: taking a snapshot reaches into the workspace, and
@@ -291,6 +292,7 @@ impl Writer {
 
         Some(Owed {
             directory,
+            machine: self.session.machine().clone(),
             snapshot,
             blobs,
             stamping,
@@ -307,7 +309,7 @@ fn perform(mut owed: Owed) -> Snapshot {
     // and the reason none of this belongs on the interface thread.
     for (at, path) in &owed.stamping {
         if let Some(buffer) = owed.snapshot.buffers.get_mut(*at) {
-            buffer.disk = Some(capture::stamp(path));
+            buffer.disk = Some(capture::stamp(&owed.machine, path));
         }
     }
 
@@ -391,14 +393,13 @@ fn describe_content(session: &Session, buffer: BufferId) -> Option<BufferContent
 #[must_use]
 pub fn read_for(key: &SessionKey) -> Option<Snapshot> {
     let state = zdt_core::state::State::discover()?;
-    let root = key.path()?;
-    store::read(&state, root)
+    store::read(&state, key)
 }
 
 /// Removes sessions that are no longer worth keeping.
 ///
 /// Once, at startup, on a worker. `keeping` is never pruned however old it is.
-pub fn prune_soon(keeping: std::path::PathBuf) {
+pub fn prune_soon(keeping: SessionKey) {
     let Some(state) = zdt_core::state::State::discover() else {
         return;
     };

@@ -34,6 +34,8 @@ pub struct Config {
     pub lsp: Lsp,
     /// The agent panel and its daemon.
     pub agent: Agent,
+    /// Machines reached over ssh, and how.
+    pub remote: Remote,
 }
 
 /// How the interface looks.
@@ -269,6 +271,68 @@ impl Default for Sessions {
             paths: vec!["~/Projects".to_owned()],
             depth: 2,
             hidden: false,
+        }
+    }
+}
+
+/// Machines reached over ssh.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct Remote {
+    /// Where the binaries sent to a machine are, on this one.
+    ///
+    /// Empty means `<data>/zdt/remote/<version>/<triple>/`. A directory that holds `zdt-hostd`
+    /// itself is used for every machine, which is what a build directory is for.
+    pub binaries: String,
+    /// How long to wait for ssh to connect, in seconds.
+    pub connect_timeout: u64,
+    /// Whether a connection that was up and dropped is tried again.
+    pub reconnect: bool,
+    /// The machines, by the name they are known as.
+    pub hosts: BTreeMap<String, RemoteHost>,
+}
+
+impl Default for Remote {
+    fn default() -> Self {
+        Self {
+            binaries: String::new(),
+            connect_timeout: 10,
+            reconnect: true,
+            hosts: BTreeMap::new(),
+        }
+    }
+}
+
+/// One machine reached over ssh.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct RemoteHost {
+    /// The ssh target, or an alias from `~/.ssh/config`. Empty means the table's name.
+    pub ssh: String,
+    /// The directories on that machine whose children are projects. `~` is its home.
+    pub paths: Vec<String>,
+    /// How far below each of them to look.
+    pub depth: usize,
+    /// Whether to offer directories whose names begin with a dot.
+    pub hidden: bool,
+    /// Where the binaries are installed on that machine.
+    pub bin: String,
+    /// Extra arguments for ssh, such as `["-J", "bastion"]`.
+    pub options: Vec<String>,
+    /// The shell terminals start there. Empty means that machine's login shell.
+    pub shell: String,
+}
+
+impl Default for RemoteHost {
+    fn default() -> Self {
+        Self {
+            ssh: String::new(),
+            paths: vec!["~/Projects".to_owned()],
+            depth: 2,
+            hidden: false,
+            bin: "~/.local/share/zdt/bin".to_owned(),
+            options: Vec::new(),
+            shell: String::new(),
         }
     }
 }

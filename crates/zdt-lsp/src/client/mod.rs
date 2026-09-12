@@ -93,6 +93,19 @@ pub struct Client {
     socket: ServerSocket,
 }
 
+/// A server's stdio, wherever it runs.
+///
+/// tokio's traits, because both a child's pipes and a channel over a connection speak them.
+pub struct Piped {
+    /// What the server writes.
+    pub reader: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
+    /// What the server reads.
+    pub writer: Box<dyn tokio::io::AsyncWrite + Send + Unpin>,
+    /// Runs once the conversation has ended: reaps the program here, closes the channel there.
+    pub finish:
+        Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>,
+}
+
 /// What the router carries: somewhere to put what the server says.
 struct Reporting {
     server: String,

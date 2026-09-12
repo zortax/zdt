@@ -112,6 +112,7 @@ pub fn StatusLine() -> impl IntoView {
 
     // What the servers say about this file, and what they are busy with. Both empty when there is
     // nothing to say, so the status line does not reserve space for a silence.
+    let link = crate::session::use_session().and_then(|session| session.link().cloned());
     let language = zgui::reactive::use_local_context::<crate::language::Language>();
     let diagnostics = {
         let (language, workspace) = (language.clone(), workspace.clone());
@@ -227,6 +228,39 @@ pub fn StatusLine() -> impl IntoView {
             }
 
             box(class = "fill") {}
+
+            // Which machine the buffer is on, when it is not this one, and whether it can be
+            // reached right now.
+            row(
+                class = "statusline__host",
+                attr:data-state = {
+                    let link = link.clone();
+                    move || link.as_ref().map(|link| link.state().word().to_owned())
+                }
+            ) {
+                {move || {
+                    use zdt_view::Erase;
+                    match link.as_ref() {
+                        Some(link) => {
+                            let text = match link.state() {
+                                crate::remote::LinkState::Down { retry_in, .. } => format!(
+                                    "{} \u{b7} retry in {}s",
+                                    link.name(),
+                                    retry_in.as_secs()
+                                ),
+                                crate::remote::LinkState::Up => link.name().to_string(),
+                                state => format!("{} \u{b7} {}", link.name(), state.word()),
+                            };
+                            view! {
+                                box(class = "statusline__dot") {}
+                                label(class = "nowrap") {{text}}
+                            }
+                            .any()
+                        }
+                        None => ().any(),
+                    }
+                }}
+            }
 
             // A dot and a word, on the right with the rest of what is *true about this buffer*.
             // No spinner: while a server is working there is a loading announcement in the corner

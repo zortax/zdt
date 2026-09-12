@@ -128,6 +128,18 @@ impl Language {
     }
 
     /// Shuts every server down.
+    /// Stops every server and starts one again for every open file.
+    ///
+    /// What a connection coming back asks for: the servers died with it, and the buffers did
+    /// not. The buffer list has not changed, so nothing else would start them.
+    pub fn restart_all(&self) {
+        self.stop_all();
+        self.inner.pool.borrow_mut().clear_failures();
+        for buffer in self.inner.workspace.order_untracked() {
+            self.opened(buffer);
+        }
+    }
+
     pub fn stop_all(&self) {
         let clients = self.inner.pool.borrow_mut().drain();
         self.inner.files.borrow_mut().clear();

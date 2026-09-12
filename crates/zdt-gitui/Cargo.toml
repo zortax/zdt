@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 zdt-git.workspace = true
+zdt-host.workspace = true
 zdt-diffview.workspace = true
 zdt-icons.workspace = true
 zdt-syntax.workspace = true

@@ -47,7 +47,8 @@ fn start(open: Open) -> anyhow::Result<()> {
         None
     } else {
         let request = zdt_ipc::Request::Attach {
-            dir: open.key.path().map(PathBuf::from).unwrap_or_default(),
+            dir: open.key.path().to_path_buf(),
+            key: open.key.to_string(),
             files: open.files.clone(),
             new_window: open.new_window,
         };
@@ -83,8 +84,19 @@ fn run(open: Open, listener: Option<std::os::unix::net::UnixListener>) -> anyhow
     zgui::reactive::install()?;
     let root = zdt::session::host::detached_root();
 
-    let title = zdt::app::window::title_for(&key.name());
-    let starting = key.clone();
+    // The window opens on a session that is here now. A directory on another machine is reached
+    // from inside the window, where there is somewhere to say how it goes.
+    let (starting, pending) = if key.is_local() {
+        (key.clone(), None)
+    } else {
+        let here = std::env::current_dir()
+            .ok()
+            .and_then(|here| SessionKey::of(&here))
+            .unwrap_or_else(|| SessionKey::Local(PathBuf::from(".")));
+        (here, Some(key.clone()))
+    };
+    let title = zdt::app::window::title_for(&starting.name());
+    let opening = starting.clone();
     // Taken once by the setup below. A `RefCell` because a `UnixListener` cannot be copied and
     // the setup closure is built before it runs.
     let listener = RefCell::new(listener);
@@ -108,29 +120,29 @@ fn run(open: Open, listener: Option<std::os::unix::net::UnixListener>) -> anyhow
         // Everything shared by every window and every session, in the one scope above them all.
         .with_context(move || {
             let global = zdt::app::global::install();
-            let host = zdt::session::host::SessionHost::new(global.clone(), root);
-            let keeping = starting.path().map(std::path::Path::to_path_buf);
+            let hosts = zdt::remote::Hosts::new(global.settings().clone(), root.clone());
+            let host = zdt::session::host::SessionHost::new(global.clone(), root, hosts.clone());
+            let keeping = key.clone();
             // The session the first window opens on. Made here rather than in that window, so a
             // window that is suspended and rebuilt attaches to the same one.
-            host.open(starting);
+            host.open(opening);
             if let Some(listener) = listener.borrow_mut().take() {
                 host.serve(listener);
             }
             // The agent surface: the daemon connection and the state every window shares.
             zdt::agent::install(&host, global.settings());
+            zdt::remote::hosts::provide(hosts);
             zdt::session::host::provide(host);
             // Sessions for directories that are gone, and ones nobody has opened in months.
-            if let Some(keeping) = keeping {
-                zdt::session::save::prune_soon(keeping);
-            }
+            zdt::session::save::prune_soon(keeping);
         })
         .run(move || {
             let host = zdt::session::host::use_host();
             let session = host
-                .find(&key)
+                .find(&starting)
                 .and_then(|id| host.session(id))
                 .expect("the session opened above every window is still there");
-            view! { Root(session = session, files = files.clone()) }
+            view! { Root(session = session, files = files.clone(), pending = pending.clone()) }
         })?;
 
     // The daemon outlives the window unless the configuration says it goes with it. Threads
@@ -158,11 +170,14 @@ fn list() -> anyhow::Result<()> {
             for session in sessions {
                 // A star on the ones a window is looking at, which is what tmux marks too.
                 let mark = if session.attached { "*" } else { " " };
+                let place = if session.key.is_empty() {
+                    session.dir.display().to_string()
+                } else {
+                    session.key
+                };
                 println!(
-                    "{mark} {:<24} {:>3} buffers  {}",
-                    session.name,
-                    session.buffers,
-                    session.dir.display(),
+                    "{mark} {:<24} {:>3} buffers  {place}",
+                    session.name, session.buffers,
                 );
             }
         }
@@ -173,10 +188,12 @@ fn list() -> anyhow::Result<()> {
 
 /// `--kill <DIR>`: takes a running zdt's session away.
 fn kill(dir: &std::path::Path) -> anyhow::Result<()> {
-    let dir = SessionKey::of(dir)
-        .and_then(|key| key.path().map(PathBuf::from))
-        .unwrap_or_else(|| dir.to_path_buf());
-    match ask(zdt_ipc::Request::Kill { dir })? {
+    let key = SessionKey::parse(&dir.to_string_lossy())
+        .or_else(|| SessionKey::of(dir))
+        .map(|key| key.to_string())
+        .unwrap_or_default();
+    let dir = dir.to_path_buf();
+    match ask(zdt_ipc::Request::Kill { dir, key })? {
         zdt_ipc::Response::Killed { dir } => {
             println!("killed {}", dir.display());
             Ok(())

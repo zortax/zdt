@@ -14,11 +14,11 @@ use tower::ServiceBuilder;
 use crate::convert::Encoding;
 use crate::registry::Wanted;
 
-use super::{Client, ClientError, Notice, Reporting};
+use super::{Client, ClientError, Notice, Piped, Reporting};
 use crate::client::capabilities::capabilities;
 
 impl Client {
-    /// Starts `wanted`, initialises it, and answers a client for it.
+    /// Starts `wanted` on this machine, initialises it, and answers a client for it.
     ///
     /// Everything the server says without being asked goes to `notices`. Async, and meant to be
     /// awaited on the background executor: it spawns a process and waits for a round trip.
@@ -27,6 +27,20 @@ impl Client {
     ///
     /// If the program will not start, or the handshake fails.
     pub async fn start(wanted: &Wanted, notices: Sender<Notice>) -> Result<Self, ClientError> {
+        let io = spawn(wanted)?;
+        Self::attach(wanted, io, notices).await
+    }
+
+    /// Speaks to `wanted`, already running behind `io`, and answers a client for it.
+    ///
+    /// # Errors
+    ///
+    /// If the handshake fails.
+    pub async fn attach(
+        wanted: &Wanted,
+        io: Piped,
+        notices: Sender<Notice>,
+    ) -> Result<Self, ClientError> {
         let reporting = Reporting {
             server: wanted.name.clone(),
             notices: notices.clone(),
@@ -87,51 +101,25 @@ impl Client {
                 .service(router)
         });
 
-        let mut command = tokio::process::Command::new(&wanted.command);
-        command
-            .args(&wanted.args)
-            .current_dir(&wanted.root)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        for (name, value) in &wanted.env {
-            command.env(name, value);
-        }
-
-        let mut child = command.spawn().map_err(|source| ClientError::Spawn {
-            command: wanted.command.clone(),
-            source,
-        })?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| ClientError::Protocol("the server has no output".to_owned()))?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| ClientError::Protocol("the server takes no input".to_owned()))?;
-
-        // `async-lsp` speaks `futures-io` and tokio's pipes speak tokio's own traits. The
+        let Piped {
+            reader,
+            writer,
+            finish,
+        } = io;
+        // `async-lsp` speaks `futures-io` and the pipes speak tokio's own traits. The
         // compatibility wrapper is the whole of the difference.
         use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-        let (stdout, stdin) = (stdout.compat(), stdin.compat_write());
+        let (reader, writer) = (reader.compat(), writer.compat_write());
 
         let name = wanted.name.clone();
         let ending = notices;
-        // The child goes into the task and stays in scope. `kill_on_drop` means dropping it
-        // kills the server, so leaving it behind here kills the process the moment this function
-        // returns. That is exactly what happened the first time. The handshake succeeded and the
-        // server was gone a moment later, reporting EOF.
         tokio::spawn(async move {
-            let mut child = child;
-            if let Err(error) = mainloop.run_buffered(stdout, stdin).await {
+            if let Err(error) = mainloop.run_buffered(reader, writer).await {
                 tracing::warn!("{name}: {error}");
             }
-            // The loop has ended, so the server has closed its side. Dropping the child now is
-            // what stops one that will not exit on its own from staying behind.
-            let _ = child.start_kill();
-            let _ = child.wait().await;
+            // The loop has ended, so the server has closed its side. Finishing now is what stops
+            // one that will not exit on its own from staying behind.
+            finish().await;
             let _ = ending.send(Notice::Exited { server: name });
         });
 
@@ -172,6 +160,48 @@ impl Client {
             socket,
         })
     }
+}
+
+/// Starts `wanted` on this machine with its stdio piped.
+///
+/// The child is killed when the conversation ends, so a server that will not exit on its own
+/// does not stay behind.
+fn spawn(wanted: &Wanted) -> Result<Piped, ClientError> {
+    let mut command = tokio::process::Command::new(&wanted.command);
+    command
+        .args(&wanted.args)
+        .current_dir(&wanted.root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    for (name, value) in &wanted.env {
+        command.env(name, value);
+    }
+
+    let mut child = command.spawn().map_err(|source| ClientError::Spawn {
+        command: wanted.command.clone(),
+        source,
+    })?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ClientError::Protocol("the server has no output".to_owned()))?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| ClientError::Protocol("the server takes no input".to_owned()))?;
+    Ok(Piped {
+        reader: Box::new(stdout),
+        writer: Box::new(stdin),
+        finish: Box::new(move || {
+            Box::pin(async move {
+                let mut child = child;
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+            })
+        }),
+    })
 }
 
 /// A directory as a URI, or an error saying why not.

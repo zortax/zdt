@@ -20,6 +20,7 @@ use crate::repo::{Error, Repo};
 
 /// What happened to one line.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub enum LineKind {
     /// It is in both, unchanged.
     Context,
@@ -31,6 +32,7 @@ pub enum LineKind {
 
 /// One line of a diff.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct Line {
     /// What happened to it.
     pub kind: LineKind,
@@ -44,6 +46,7 @@ pub struct Line {
 
 /// One run of changed lines, and the unchanged ones around it.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DiffHunk {
     /// Where it starts in the old file, counting from one.
     pub old_start: u32,
@@ -86,6 +89,7 @@ impl DiffHunk {
 
 /// The whole of what changed in one file.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct FileDiff {
     /// Which file, as git names it.
     pub path: String,

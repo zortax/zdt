@@ -24,7 +24,8 @@ pub use crate::tree::read::{Ignores, read, read_with};
 /// What sets an entry apart from an ordinary one.
 ///
 /// Two independent facts. A dotfile that git also leaves out is both.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Standing {
     /// Whether its name begins with a dot.
     pub hidden: bool,
@@ -41,7 +42,7 @@ impl Standing {
 }
 
 /// One thing in a directory.
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Entry {
     /// Where it is.
     pub path: PathBuf,
@@ -77,7 +78,8 @@ pub struct Row {
 }
 
 /// What to show and what to leave out.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 pub struct Filter {
     /// Whether to show what begins with a dot.
     pub hidden: bool,
@@ -96,8 +98,62 @@ impl Filter {
     }
 }
 
+/// What reads a directory for the tree.
+///
+/// One trait, so the tree is the same over a directory on this machine and over one at the far
+/// end of a connection. Every method blocks; the tree runs on a worker.
+pub trait Reader: Send + 'static {
+    /// What is directly inside `path`, or nothing when it is not a directory.
+    fn read(&mut self, path: &Path, filter: Filter) -> Option<Vec<Entry>>;
+
+    /// The same for many, in one trip where the reader has one to make.
+    fn read_many(&mut self, paths: &[PathBuf], filter: Filter) -> Vec<Option<Vec<Entry>>> {
+        paths.iter().map(|path| self.read(path, filter)).collect()
+    }
+
+    /// Forgets the ignore rules, so the next read reads them again.
+    fn reset(&mut self) {}
+}
+
+/// A reader over this machine's filesystem.
+pub struct LocalReader {
+    root: PathBuf,
+    ignores: Ignores,
+}
+
+impl LocalReader {
+    /// A reader with the ignore rules rooted at `root`.
+    #[must_use]
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        let root = root.into();
+        Self {
+            ignores: Ignores::new(&root),
+            root,
+        }
+    }
+}
+
+impl Reader for LocalReader {
+    fn read(&mut self, path: &Path, filter: Filter) -> Option<Vec<Entry>> {
+        path.is_dir()
+            .then(|| read_with(path, filter, &mut self.ignores))
+    }
+
+    fn reset(&mut self) {
+        self.ignores = Ignores::new(&self.root);
+    }
+}
+
+/// A reader that answers nothing, for a tree standing in for one that is away.
+struct Nothing;
+
+impl Reader for Nothing {
+    fn read(&mut self, _: &Path, _: Filter) -> Option<Vec<Entry>> {
+        None
+    }
+}
+
 /// The tree.
-#[derive(Debug)]
 pub struct Tree {
     root: PathBuf,
     filter: Filter,
@@ -105,22 +161,45 @@ pub struct Tree {
     expanded: BTreeSet<PathBuf>,
     /// What is in each directory that has been read.
     children: BTreeMap<PathBuf, Vec<Entry>>,
-    /// The ignore files over the whole tree, read once and kept.
-    ignores: Ignores,
+    /// What reads a directory.
+    reader: Box<dyn Reader>,
+}
+
+impl std::fmt::Debug for Tree {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("Tree")
+            .field("root", &self.root)
+            .field("filter", &self.filter)
+            .field("expanded", &self.expanded)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Tree {
-    /// A tree over `root`, with nothing open yet.
+    /// A tree over `root`, read through `reader`, with nothing open yet.
     #[must_use]
-    pub fn new(root: impl Into<PathBuf>, filter: Filter) -> Self {
-        let root = root.into();
+    pub fn new(root: impl Into<PathBuf>, filter: Filter, reader: Box<dyn Reader>) -> Self {
         Self {
-            ignores: Ignores::new(&root),
-            root,
+            root: root.into(),
             filter,
             expanded: BTreeSet::new(),
             children: BTreeMap::new(),
+            reader,
         }
+    }
+
+    /// A tree over a directory on this machine.
+    #[must_use]
+    pub fn local(root: impl Into<PathBuf>, filter: Filter) -> Self {
+        let root = root.into();
+        let reader = LocalReader::new(&root);
+        Self::new(root, filter, Box::new(reader))
+    }
+
+    /// A tree that reads nothing, to stand in for one that is away on a worker.
+    #[must_use]
+    pub fn placeholder(root: impl Into<PathBuf>, filter: Filter) -> Self {
+        Self::new(root, filter, Box::new(Nothing))
     }
 
     /// The directory it is rooted at.
@@ -175,11 +254,10 @@ impl Tree {
     /// Blocking. Called from a worker, because a directory on a network share can take as long as
     /// it likes.
     pub fn expand(&mut self, path: &Path) {
-        if !path.is_dir() {
-            return;
-        }
         if !self.children.contains_key(path) {
-            let entries = read_with(path, self.filter, &mut self.ignores);
+            let Some(entries) = self.reader.read(path, self.filter) else {
+                return;
+            };
             self.children.insert(path.to_path_buf(), entries);
         }
         self.expanded.insert(path.to_path_buf());
@@ -200,8 +278,21 @@ impl Tree {
     /// forty of those on the interface thread is a frame nobody sees the end of. Paths that are
     /// no longer directories are skipped.
     pub fn restore_expanded(&mut self, paths: &[PathBuf]) {
+        let unread: Vec<PathBuf> = paths
+            .iter()
+            .filter(|path| !self.children.contains_key(*path))
+            .cloned()
+            .collect();
+        let read = self.reader.read_many(&unread, self.filter);
+        for (path, entries) in unread.into_iter().zip(read) {
+            if let Some(entries) = entries {
+                self.children.insert(path, entries);
+            }
+        }
         for path in paths {
-            self.expand(path);
+            if self.children.contains_key(path) {
+                self.expanded.insert(path.clone());
+            }
         }
     }
 
@@ -226,16 +317,19 @@ impl Tree {
     ///
     /// Blocking.
     pub fn refresh(&mut self) {
-        self.ignores = Ignores::new(&self.root);
+        self.reader.reset();
         self.children.clear();
         let open: Vec<PathBuf> = self.expanded.iter().cloned().collect();
-        for path in open {
-            if path.is_dir() {
-                let entries = read_with(&path, self.filter, &mut self.ignores);
-                self.children.insert(path, entries);
-            } else {
+        let read = self.reader.read_many(&open, self.filter);
+        for (path, entries) in open.into_iter().zip(read) {
+            match entries {
+                Some(entries) => {
+                    self.children.insert(path, entries);
+                }
                 // It was a directory when it was opened and is not one now.
-                self.expanded.remove(&path);
+                None => {
+                    self.expanded.remove(&path);
+                }
             }
         }
     }
@@ -344,7 +438,7 @@ mod tests {
     #[test]
     fn a_closed_tree_has_only_what_is_open() {
         let root = sample("closed");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         assert!(tree.rows().is_empty(), "nothing has been opened");
 
         tree.expand(&root);
@@ -356,7 +450,7 @@ mod tests {
     #[test]
     fn opening_a_directory_puts_its_children_under_it() {
         let root = sample("children");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.expand(&root);
         tree.expand(&root.join("src"));
 
@@ -380,7 +474,7 @@ mod tests {
     #[test]
     fn closing_a_directory_hides_its_children_and_keeps_what_was_read() {
         let root = sample("closing");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.expand(&root);
         tree.expand(&root.join("src"));
         tree.collapse(&root.join("src"));
@@ -396,7 +490,7 @@ mod tests {
     #[test]
     fn revealing_a_file_opens_the_way_to_it() {
         let root = sample("reveal");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.reveal(&root.join("src/main.rs"));
 
         assert!(tree.is_expanded(&root.join("src")));
@@ -410,7 +504,7 @@ mod tests {
     #[test]
     fn revealing_something_outside_the_project_does_nothing() {
         let root = sample("outside");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.reveal(std::path::Path::new("/etc/hosts"));
         assert!(tree.rows().is_empty());
         let _ = std::fs::remove_dir_all(&root);
@@ -419,7 +513,7 @@ mod tests {
     #[test]
     fn changing_what_is_shown_reads_everything_again() {
         let root = sample("filter");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.expand(&root);
         assert_eq!(tree.rows().len(), 2);
 
@@ -436,7 +530,7 @@ mod tests {
     #[test]
     fn a_directory_that_has_become_a_file_stops_being_open() {
         let root = sample("became");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.expand(&root);
         tree.expand(&root.join("src"));
 
@@ -452,7 +546,7 @@ mod tests {
     fn a_rule_written_after_the_tree_was_read_decides_what_shows() {
         // What `tree.ignore` leans on: the rules are read again, so the row it named greys out.
         let root = sample("rewritten");
-        let mut tree = Tree::new(&root, Filter::default());
+        let mut tree = Tree::local(&root, Filter::default());
         tree.expand(&root);
         assert!(tree.rows().iter().any(|row| row.entry.name == "src"));
 

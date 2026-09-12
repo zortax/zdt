@@ -740,6 +740,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "cephal"
+version = "0.1.0"
+
+[[package]]
 name = "cfg-if"
 version = "1.0.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2690,12 +2694,6 @@ dependencies = [
  "memchr",
  "memmap2",
 ]
-
-[[package]]
-name = "grid"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b40ca9252762c466af32d0b1002e91e4e1bc5398f77455e55474deb466355ff5"
 
 [[package]]
 name = "guardian"
@@ -5796,13 +5794,14 @@ dependencies = [
 ]
 
 [[package]]
-name = "taffy"
-version = "0.12.2"
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
- "arrayvec",
- "grid",
- "serde",
- "slotmap",
+ "filetime",
+ "libc",
+ "xattr",
 ]
 
 [[package]]
@@ -7357,6 +7356,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea6fc2961e4ef194dcbfe56bb845534d0dc8098940c7e5c012a258bfec6701bd"
 
 [[package]]
+name = "xattr"
+version = "1.6.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32e45ad4206f6d2479085147f02bc2ef834ac85886624a23575ae137c8aa8156"
+dependencies = [
+ "libc",
+ "rustix 1.1.4",
+]
+
+[[package]]
 name = "xcursor"
 version = "0.3.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7406,6 +7415,14 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "dirs",
+]
 
 [[package]]
 name = "yazi"
@@ -7560,6 +7577,7 @@ dependencies = [
  "anyhow",
  "compact_str",
  "excalidraw",
+ "flume",
  "image",
  "lsp-types",
  "notify",
@@ -7586,6 +7604,7 @@ dependencies = [
  "zdt-excalidraw",
  "zdt-git",
  "zdt-gitui",
+ "zdt-host",
  "zdt-icons",
  "zdt-ipc",
  "zdt-lsp",
@@ -7635,8 +7654,7 @@ dependencies = [
  "tokio",
  "tracing",
  "zdt-agent",
- "zdt-core",
- "zdt-ipc",
+ "zdt-host",
  "zdt-view",
  "zgui",
 ]
@@ -7760,6 +7778,7 @@ version = "0.1.0"
 dependencies = [
  "gix",
  "rustc-hash 2.1.3",
+ "serde",
  "thiserror 2.0.20",
  "tracing",
 ]
@@ -7770,6 +7789,7 @@ version = "0.1.0"
 dependencies = [
  "zdt-diffview",
  "zdt-git",
+ "zdt-host",
  "zdt-icons",
  "zdt-syntax",
  "zdt-view",
@@ -7779,6 +7799,37 @@ dependencies = [
  "zgui-testkit-view",
  "zgui-ui",
  "zgui-ui-primitives",
+]
+
+[[package]]
+name = "zdt-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "dirs",
+ "flume",
+ "portable-pty",
+ "serde",
+ "serde_json",
+ "tar",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "zdt-agent",
+ "zdt-core",
+ "zdt-git",
+ "zdt-ipc",
+]
+
+[[package]]
+name = "zdt-hostd"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "zdt-host",
 ]
 
 [[package]]
@@ -7989,6 +8040,7 @@ dependencies = [
  "zgui-geom",
  "zgui-input",
  "zgui-layout",
+ "zgui-profile",
  "zgui-scene",
  "zgui-vocab",
 ]
@@ -8188,10 +8240,10 @@ dependencies = [
 name = "zgui-layout"
 version = "0.1.0"
 dependencies = [
+ "cephal",
  "rayon",
  "rustc-hash 2.1.3",
  "smallvec",
- "taffy",
  "tracing",
  "zgui-arena",
  "zgui-bits",
